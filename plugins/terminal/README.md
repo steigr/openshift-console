@@ -314,6 +314,22 @@ Picking a different container or VNC target is a new session and also starts the
 - The console container needs a real `height`; `min-height` alone leaves noVNC's `height: 100%`
   wrapper at zero and it scales the framebuffer to 0x0.
 
+## Planned: `cntr` shell mode
+
+A second way to open a container's plain Terminal entry, for containers without a shell of their
+own (distroless, `scratch`, read-only root, non-root user). It works like
+[cntr](https://github.com/Mic92/cntr): a node agent runs the shell with tools from an
+operator-chosen toolkit image, inside the container's namespaces, in a sibling cgroup with limits
+of its own. The container's filesystem appears under `/var/lib/cntr`.
+
+- The cluster default is `exec` (as today) or `cntr`, set with chart value `podTerminal.shellMode`.
+- The pod annotation `shell.container.kubernetes.io/mode` overrides it, for the whole pod or per
+  container (`exec,app=cntr`).
+- A `cntr` session needs both `create pods/exec` and `patch pods/ephemeralcontainers`, and falls
+  back to `exec` when the second is missing.
+
+VNC entries are unaffected. Not implemented yet: see [CNTR-SHELL-PLAN.md](CNTR-SHELL-PLAN.md).
+
 ## Requires
 
 The console patches `patches/0019-pod-terminal-flag-gate.patch` (Pod tab flag-gate) and
