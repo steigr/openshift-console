@@ -13,6 +13,10 @@ data:
   # Also used directly by this plugin's own Node terminal tab
   # (TERMINAL_PLUGIN_NODE_TERMINAL_ENABLED=true) when it builds the debug pod itself.
   spec: |
+    {{- with .Values.imagePullSecrets }}
+    imagePullSecrets:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     hostPID: {{ .Values.nodeTerminal.hostPID }}
     containers:
       - name: {{ .Values.nodeTerminal.containerName }}

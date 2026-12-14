@@ -45,6 +45,18 @@ spec:
             # ServiceAccount token.
             - name: USE_SERVICE_ACCOUNT_TOKEN
               value: {{ .Values.useServiceAccountToken | quote }}
+            {{- with .Values.expiry.criticalRemaining }}
+            - name: EXPIRY_CRITICAL_REMAINING
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.expiry.criticalDates }}
+            - name: EXPIRY_CRITICAL_DATES
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.expiry.criticalDatesGrace }}
+            - name: EXPIRY_CRITICAL_DATES_GRACE
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

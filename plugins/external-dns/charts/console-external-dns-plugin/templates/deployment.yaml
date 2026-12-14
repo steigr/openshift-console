@@ -45,6 +45,12 @@ spec:
               value: {{ .Values.resolver | quote }}
             - name: EXTERNAL_DNS_TXT_HERITAGE_MARKER
               value: {{ .Values.txtHeritageMarker | quote }}
+            - name: EXTERNAL_DNS_TXT_PREFIXES
+              value: {{ join "," .Values.txtPrefixes | quote }}
+            - name: EXTERNAL_DNS_TXT_SUFFIXES
+              value: {{ join "," .Values.txtSuffixes | quote }}
+            - name: EXTERNAL_DNS_TXT_WILDCARD_REPLACEMENT
+              value: {{ .Values.txtWildcardReplacement | quote }}
           ports:
             - name: {{ .Values.service.name }}
               containerPort: {{ .Values.service.port }}

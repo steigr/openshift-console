@@ -1,10 +1,11 @@
-ARG GOLANG_VERSION=1.26.3
+ARG GOLANG_VERSION=1.26.10
 ARG NODE_VERSION=22.9.0-slim
 
 FROM golang:${GOLANG_VERSION} AS golang
 FROM node:${NODE_VERSION} AS node
 
 FROM node AS networking-console-plugin-builder
+ENV CYPRESS_INSTALL_BINARY=0
 WORKDIR /opt/networking-console-plugin
 ARG NETWORKING_CONSOLE_PLUGIN_REPO=https://github.com/openshift/networking-console-plugin
 ARG NETWORKING_CONSOLE_PLUGIN_REF=12a0ef6ccbd0fc24b54f78abb4ac881cb542cf8a

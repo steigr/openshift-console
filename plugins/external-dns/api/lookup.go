@@ -24,7 +24,7 @@ var defaultResolver = envOrDefault("EXTERNAL_DNS_RESOLVER", "1.1.1.1")
 // Which address families to resolve/consider - both on by default. When a
 // family is disabled, its A/AAAA records are never queried at all, and its
 // record-type-prefixed TXT ownership check (a-<name> / aaaa-<name> - see
-// txtRecordTypePrefixes below) is skipped too, since a claim for a record
+// txtRecordTypes below) is skipped too, since a claim for a record
 // type this backend doesn't look up is not useful to report on.
 var (
 	enableIPv4 = envBoolOrDefault("EXTERNAL_DNS_ENABLE_IPV4", true)
@@ -164,29 +164,105 @@ func parseTXTClaim(data string) (managed bool, ownerID string) {
 	return true, ""
 }
 
-// txtRecordTypePrefixes returns the record-type prefixes external-dns' TXT
-// registry falls back to (e.g. "a-<name>", "aaaa-<name>") when a name has
-// endpoints of more than one record type - claiming ownership at the bare
-// name would then be ambiguous about which RRset it covers. Whether a given
-// name actually used the bare form or a prefixed one depends on what else
-// shares that name, so all variants have to be checked. "a-"/"aaaa-" are
-// only included when their address family is enabled - a claim for a record
-// type this backend doesn't resolve isn't useful to report on. "" (bare) and
-// "cname-" aren't family-specific, so they're always checked.
-func txtRecordTypePrefixes() []string {
-	prefixes := []string{""}
+// The --txt-prefix / --txt-suffix / --txt-wildcard-replacement values of the
+// external-dns instance(s) whose claims should be recognized. Prefixes and
+// suffixes are comma-separated lists because a cluster may run several
+// instances with their own affix each (e.g. "global." and "regional."). The
+// unaffixed layout is always checked in addition, so an instance running
+// without an affix keeps being recognized.
+var (
+	txtPrefixes            = envList("EXTERNAL_DNS_TXT_PREFIXES")
+	txtSuffixes            = envList("EXTERNAL_DNS_TXT_SUFFIXES")
+	txtWildcardReplacement = os.Getenv("EXTERNAL_DNS_TXT_WILDCARD_REPLACEMENT")
+)
+
+// txtRecordTypeTemplate is the placeholder external-dns substitutes with the
+// lower-case record type inside --txt-prefix/--txt-suffix.
+const txtRecordTypeTemplate = "%{record_type}"
+
+// txtAffix is one external-dns instance's --txt-prefix or --txt-suffix
+// (external-dns refuses to start with both set, so at most one is non-empty).
+type txtAffix struct {
+	prefix, suffix string
+}
+
+func txtAffixes() []txtAffix {
+	affixes := []txtAffix{{}}
+	for _, p := range txtPrefixes {
+		affixes = append(affixes, txtAffix{prefix: p})
+	}
+	for _, s := range txtSuffixes {
+		affixes = append(affixes, txtAffix{suffix: s})
+	}
+	return affixes
+}
+
+// txtRecordTypes returns the record types whose type-qualified ownership
+// claim is checked. "a"/"aaaa" are only included when their address family is
+// enabled - a claim for a record type this backend doesn't resolve isn't
+// useful to report on. "cname" isn't family-specific, so it's always checked.
+func txtRecordTypes() []string {
+	var types []string
 	if enableIPv4 {
-		prefixes = append(prefixes, "a-")
+		types = append(types, "a")
 	}
 	if enableIPv6 {
-		prefixes = append(prefixes, "aaaa-")
+		types = append(types, "aaaa")
 	}
-	return append(prefixes, "cname-")
+	return append(types, "cname")
+}
+
+// txtName mirrors external-dns' affixNameMapper (registry/txt.go): the affix
+// wraps the hostname's first label, and the new registry format additionally
+// qualifies that label with "<type>-" unless the affix already carries the
+// type via %{record_type}. recordType "" yields the old, untyped format.
+func (a txtAffix) txtName(hostname, recordType string) string {
+	labels := strings.SplitN(hostname, ".", 2)
+	if txtWildcardReplacement != "" && labels[0] == "*" {
+		labels[0] = txtWildcardReplacement
+	}
+
+	prefix := strings.ReplaceAll(a.prefix, txtRecordTypeTemplate, recordType)
+	suffix := strings.ReplaceAll(a.suffix, txtRecordTypeTemplate, recordType)
+	typeInAffix := strings.Contains(a.prefix+a.suffix, txtRecordTypeTemplate)
+	if recordType != "" && !typeInAffix {
+		labels[0] = recordType + "-" + labels[0]
+	}
+
+	name := prefix + labels[0] + suffix
+	if len(labels) == 2 {
+		name += "." + labels[1]
+	}
+	return name
+}
+
+// txtOwnershipNames returns every name an external-dns registry TXT claim for
+// hostname may live at: per configured affix, the old untyped format and the
+// new type-qualified one (e.g. "global.a-<name>") for each record type.
+// Whether an instance writes one, the other or both depends on its
+// --txt-new-format-only setting and external-dns version, so all are checked.
+func txtOwnershipNames(hostname string) []string {
+	types := txtRecordTypes()
+	seen := make(map[string]struct{})
+	var names []string
+	add := func(name string) {
+		if _, dup := seen[name]; !dup {
+			seen[name] = struct{}{}
+			names = append(names, name)
+		}
+	}
+	for _, affix := range txtAffixes() {
+		add(affix.txtName(hostname, ""))
+		for _, t := range types {
+			add(affix.txtName(hostname, t))
+		}
+	}
+	return names
 }
 
 // resolveHostname checks whether hostname carries an external-dns registry
-// TXT ownership record - at the bare name or one of its record-type-prefixed
-// variants - and if so which instance (--txt-owner-id) claims it. The
+// TXT ownership record - at any of the names txtOwnershipNames derives for
+// it - and if so which instance (--txt-owner-id) claims it. The
 // returned duration is how long the result should be cached for - always
 // fallbackCacheTTL since plain DNS doesn't expose real TTLs (see cache.go).
 func resolveHostname(ctx context.Context, resolver, hostname string) (HostnameResult, time.Duration) {
@@ -233,8 +309,8 @@ func resolveHostname(ctx context.Context, resolver, hostname string) (HostnameRe
 }
 
 // lookupTXTOwnership checks hostname's external-dns registry TXT claim - at
-// the bare name or one of its record-type-prefixed variants (see
-// txtRecordTypePrefixes) - concurrently, and returns whether it's managed
+// every name txtOwnershipNames derives for it - concurrently, and returns
+// whether it's managed
 // and by which --txt-owner-id. Shared by resolveHostname and
 // resolveDNSSettings (dnssettings.go).
 func lookupTXTOwnership(ctx context.Context, resolver, hostname string) (managed bool, ownerID string, err error) {
@@ -242,7 +318,7 @@ func lookupTXTOwnership(ctx context.Context, resolver, hostname string) (managed
 	var wg sync.WaitGroup
 	var firstErr error
 
-	for _, prefix := range txtRecordTypePrefixes() {
+	for _, txtName := range txtOwnershipNames(hostname) {
 		wg.Add(1)
 		go func(name string) {
 			defer wg.Done()
@@ -263,7 +339,7 @@ func lookupTXTOwnership(ctx context.Context, resolver, hostname string) (managed
 					}
 				}
 			}
-		}(prefix + hostname)
+		}(txtName)
 	}
 	wg.Wait()
 
@@ -400,6 +476,18 @@ func envOrDefault(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// envList returns key's comma-separated value, trimmed, with empty
+// entries dropped.
+func envList(key string) []string {
+	var list []string
+	for _, v := range strings.Split(os.Getenv(key), ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			list = append(list, v)
+		}
+	}
+	return list
 }
 
 func envBoolOrDefault(key string, def bool) bool {

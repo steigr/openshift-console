@@ -151,6 +151,13 @@ auth:
   # serviceAccountToken: true to do anything; left off, plugin backends keep
   # receiving the user's own token.
   pluginImpersonation: false
+  # Sets BRIDGE_USER_AUTH_OIDC_TOKEN_PASSTHROUGH=true. Console uses the
+  # upstream access token dex returns in passthrough_access_token (scope
+  # token_passthrough) as the user's bearer token instead of the id_token.
+  # Needs dex's tokenPassthrough.allowedClients to include this client; the
+  # login fails if dex does not return the token. Mutually exclusive with
+  # serviceAccountToken.
+  oidcTokenPassthrough: false
   # Sets BRIDGE_USER_AUTH_OIDC_DEBUG_LOGS=true. Enables verbose OIDC
   # login/refresh flow tracing (backend klog + frontend browser console),
   # independent of -v verbosity.
@@ -196,6 +203,10 @@ config:
   # One of: okd, openshift, ocp, online, dedicated, azure, rosa.
   branding: okd
   customProductName: ""
+  # ConfigMap whose logo.svg key is mounted at <publicDir>/assets/logo.svg
+  # and selected for both Light and Dark via BRIDGE_CUSTOM_LOGO_FILES.
+  # Used by the masthead and About dialog. Empty keeps built-in branding.
+  logoConfigMapName: ""
   documentationBaseUrl: ""
   statuspageId: ""
   # in-cluster is the only mode that makes sense for a real Deployment;
@@ -240,6 +251,10 @@ config:
   #     from the AKS Release Tracker's feed (releases.aks.azure.com), so an AKS
   #     cluster is measured against what it can actually upgrade to rather
   #     than upstream. Previews only with ?preview=true. e.g. aks://westeurope
+  #   - aks://auto-discover/with-workload-identity: discover subscription and
+  #     location through IMDS and query ARM using projected Azure Workload
+  #     Identity credentials. Missing inputs warn and skip the comparison;
+  #     denied requests back off for 24 hours (per bridge process).
   # bridge fetches it and caches the result for an hour, so it goes through
   # the pod's egress (HTTPS_PROXY) and can point at a mirror on a disconnected
   # cluster. Empty hides the row.
@@ -290,7 +305,7 @@ i18nNamespaces: []
 # "https://cert-manager-console-plugin.<ns>.svc:8080" for the chart at
 # plugins/cert-manager/charts/console-cert-manager-plugin. Left empty by
 # default so this chart doesn't hardcode cross-chart namespace assumptions;
-# fill in per-environment, or set from an umbrella chart.
+# fill in per-environment, or set from a parent chart.
 #
 # An entry may also declare a `proxy`, which adds it to BRIDGE_PLUGIN_PROXY:
 # console then proxies /api/proxy/plugin/<name>/<alias>/... to the plugin's
@@ -317,8 +332,8 @@ plugins: []
 #     caCertificate: ""
 
 # The same plugins as a map keyed by an arbitrary id, appended after `plugins`
-# above. A map rather than a list so that layered values files (and an
-# umbrella chart's import-values -- openshift-console-stack fills this from
+# above. A map rather than a list so that layered values files (and a
+# parent chart's import-values -- openshift-console-stack fills this from
 # whichever plugin subcharts are enabled) can add, change or drop single
 # entries. Each entry takes everything a `plugins` entry does, plus:
 #   enabled: false        -- skip the entry (an entry without a name is
@@ -347,6 +362,12 @@ pluginRegistry: {}
 # its own in-cluster CMO defaults.
 monitoring:
   internalProtocolScheme: ""
+  # Browser-facing URLs for the Observe links (BRIDGE_*_PUBLIC_URL).
+  # thanosPublicUrl falls back to prometheusPublicUrl.
+  prometheusPublicUrl: ""
+  thanosPublicUrl: ""
+  alertmanagerPublicUrl: ""
+  grafanaPublicUrl: ""
   thanosHost: ""
   thanosTenancyHost: ""
   thanosTenancyForRulesHost: ""

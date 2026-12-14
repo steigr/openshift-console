@@ -99,3 +99,4 @@ affinity: {}
 consolePlugin:
   create: true
   displayName: "External Secrets console plugin"
+  basePath: /api/plugins/external-secrets/

@@ -14,7 +14,7 @@
 #                        otherwise replace in app.kubernetes.io/name and the
 #                        container name;
 #   instanceOverride  -- app.kubernetes.io/instance, which would otherwise be
-#                        this umbrella's release name. Part of every selector,
+#                        this chart's release name. Part of every selector,
 #                        and selectors are immutable, so it has to keep its old
 #                        value for an existing Deployment/DaemonSet to be
 #                        updated rather than rejected.
@@ -173,6 +173,19 @@ kubevirt:
     name: kubevirt-plugin
     url: http://kubevirt-plugin:8080/
     order: 100
+
+# plugins/assessment/charts/console-assessment-plugin: lists of Trivy Operator
+# reports; its nav section only appears where the VulnerabilityReport CRD is
+# served.
+assessment:
+  enabled: false
+  nameOverride: console-assessment-plugin
+  fullnameOverride: assessment-plugin
+  instanceOverride: assessment-plugin
+  consoleRegistration:
+    name: assessment-console-plugin
+    url: http://assessment-plugin:8080/api/plugins/assessment
+    order: 110
 
 # plugins/openshift-synchronizer/charts/openshift-synchronizer: mirrors every
 # Namespace onto a Project (needs the Project CRD from openshift-console-crds)

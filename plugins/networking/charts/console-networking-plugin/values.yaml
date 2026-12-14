@@ -101,3 +101,5 @@ affinity: {}
 consolePlugin:
   create: true
   displayName: "Networking console plugin"
+  # Embedded frontend location in this repository's networking plugin image.
+  basePath: /api/plugins/networking/

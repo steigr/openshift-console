@@ -1,0 +1,182 @@
+diff --git a/pkg/server/server.go b/pkg/server/server.go
+--- a/pkg/server/server.go
++++ b/pkg/server/server.go
+@@ -270,6 +270,38 @@
+ // on k8s API requests. Set via the --user-auth-service-account-token flag.
+ func SetServiceAccountTokenAuth(enabled bool) {
+ 	serviceAccountTokenAuth = enabled
++	auth.KubernetesClientConfigurer = configureKubernetesClient
++}
++
++func configureKubernetesClient(config *rest.Config, user *auth.User) error {
++	if !serviceAccountTokenAuth {
++		return nil
++	}
++	request, err := http.NewRequest(http.MethodGet, config.Host, nil)
++	if err != nil {
++		return err
++	}
++	injectImpersonateUserHeader(request, user)
++	injectImpersonateGroupHeaders(request, user)
++	username := request.Header.Get("Impersonate-User")
++	if username == "" {
++		return fmt.Errorf("cannot derive Kubernetes impersonation identity from session")
++	}
++	token, err := os.ReadFile(serviceAccountTokenFile)
++	if err != nil {
++		return err
++	}
++	if strings.TrimSpace(string(token)) == "" {
++		return fmt.Errorf("service account token is empty")
++	}
++	config.BearerToken = strings.TrimSpace(string(token))
++	config.BearerTokenFile = serviceAccountTokenFile
++	config.Impersonate = rest.ImpersonationConfig{
++		UserName: username,
++		Groups:   request.Header.Values("Impersonate-Group"),
++	}
++	config.Impersonate.Groups = append(config.Impersonate.Groups, "system:authenticated")
++	return nil
+ }
+ 
+ // pluginImpersonation extends service-account-token auth to the requests console
+diff --git a/pkg/auth/metrics.go b/pkg/auth/metrics.go
+--- a/pkg/auth/metrics.go
++++ b/pkg/auth/metrics.go
+@@ -89,6 +89,12 @@
+ 		Transport:   m.anonymousInternalProxiedK8SRT,
+ 		BearerToken: ls.AccessToken(),
+ 		Timeout:     30 * time.Second,
++	}
++	if err := ConfigureKubernetesClient(configWithBearerToken, &User{
++		ID: ls.UserID(), Username: ls.Username(), Email: ls.Email(), Groups: ls.Groups(),
++	}); err != nil {
++		klog.Errorf("Failed to configure login metrics Kubernetes client: %v", err)
++		return
+ 	}
+ 	role := UnknownLoginRole
+ 
+diff --git a/pkg/usersettings/handlers.go b/pkg/usersettings/handlers.go
+--- a/pkg/usersettings/handlers.go
++++ b/pkg/usersettings/handlers.go
+@@ -217,6 +217,9 @@
+ 	// copy the anon config for the user and authenticate the transport with the user's token
+ 	userConfig := rest.CopyConfig(h.anonClientConfig)
+ 	userConfig.BearerToken = user.Token
++	if err := auth.ConfigureKubernetesClient(userConfig, user); err != nil {
++		return nil, err
++	}
+ 
+ 	client, err := kubernetes.NewForConfig(userConfig)
+ 	if err != nil {
+diff --git a/pkg/olm/utils.go b/pkg/olm/utils.go
+--- a/pkg/olm/utils.go
++++ b/pkg/olm/utils.go
+@@ -36,6 +36,9 @@
+ 		Host:        o.apiServerURL,
+ 		Transport:   o.client.Transport,
+ 		BearerToken: user.Token,
++	}
++	if err := auth.ConfigureKubernetesClient(config, user); err != nil {
++		return nil, err
+ 	}
+ 
+ 	return config, nil
+diff --git a/frontend/packages/console-shared/src/hooks/useUser.ts b/frontend/packages/console-shared/src/hooks/useUser.ts
+--- a/frontend/packages/console-shared/src/hooks/useUser.ts
++++ b/frontend/packages/console-shared/src/hooks/useUser.ts
+@@ -65,7 +65,7 @@
+     }
+     return stored;
+   };
+-  const localStoredUsername = !currentUsername ? getLocalStoredUsername() : undefined;
++  const localStoredUsername = getLocalStoredUsername();
+   const effectiveUsername = currentUsername || localStoredUsername;
+ 
+   // Create a robust display name that always has a fallback
+@@ -73,6 +73,9 @@
+     // Prefer fullName if it exists and is not empty
+     if (currentFullName && currentFullName.trim()) {
+       return currentFullName.trim();
++    }
++    if (localStoredUsername && localStoredUsername.trim()) {
++      return localStoredUsername.trim();
+     }
+     // Fallback to username if it exists and is not empty
+     if (effectiveUsername && effectiveUsername.trim()) {
+diff --git a/pkg/auth/kubernetes_config.go b/pkg/auth/kubernetes_config.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/auth/kubernetes_config.go
+@@ -0,0 +1,14 @@
++package auth
++
++import "k8s.io/client-go/rest"
++
++// KubernetesClientConfigurer is installed at startup for service-account impersonation.
++// It only applies to clients calling the Kubernetes API, never external services.
++var KubernetesClientConfigurer func(*rest.Config, *User) error
++
++func ConfigureKubernetesClient(config *rest.Config, user *User) error {
++	if KubernetesClientConfigurer != nil {
++		return KubernetesClientConfigurer(config, user)
++	}
++	return nil
++}
+diff --git a/pkg/server/kubernetes_client_test.go b/pkg/server/kubernetes_client_test.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/server/kubernetes_client_test.go
+@@ -0,0 +1,52 @@
++package server
++
++import (
++	"encoding/base64"
++	"os"
++	"path/filepath"
++	"reflect"
++	"testing"
++
++	"github.com/openshift/console/pkg/auth"
++	"k8s.io/client-go/rest"
++)
++
++func TestConfigureKubernetesClientImpersonation(t *testing.T) {
++	enabled, identifier, tokenFile := serviceAccountTokenAuth, preferredUserIdentifier, serviceAccountTokenFile
++	matcher, exclude := oidcGroupMatcher, oidcExcludeGroupMatcher
++	t.Cleanup(func() {
++		serviceAccountTokenAuth, preferredUserIdentifier, serviceAccountTokenFile = enabled, identifier, tokenFile
++		oidcGroupMatcher, oidcExcludeGroupMatcher = matcher, exclude
++	})
++	serviceAccountTokenAuth, preferredUserIdentifier = true, "object-id"
++	oidcGroupMatcher, oidcExcludeGroupMatcher = "^allowed-", "blocked$"
++	serviceAccountTokenFile = filepath.Join(t.TempDir(), "token")
++	if err := os.WriteFile(serviceAccountTokenFile, []byte("service-token\n"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	const uuid = "12345678-1234-5678-9abc-123456789abc"
++	user := &auth.User{
++		ID:    base64.RawURLEncoding.EncodeToString([]byte("\x0a\x24" + uuid + "\x12\x07default")),
++		Token: "original-oidc-token", Groups: []string{"allowed-reader", "other", "allowed-blocked"},
++	}
++	config := &rest.Config{Host: "https://kubernetes.example", BearerToken: user.Token}
++	if err := configureKubernetesClient(config, user); err != nil {
++		t.Fatal(err)
++	}
++	if config.BearerToken != "service-token" || config.Impersonate.UserName != uuid {
++		t.Fatal("Kubernetes client did not receive service credentials with session-derived identity")
++	}
++	if !reflect.DeepEqual(config.Impersonate.Groups, []string{"allowed-reader", "system:authenticated"}) {
++		t.Fatalf("unexpected impersonation groups: %v", config.Impersonate.Groups)
++	}
++	if user.Token != "original-oidc-token" {
++		t.Fatal("original user token was changed")
++	}
++	invalidConfig := &rest.Config{Host: config.Host}
++	if err := configureKubernetesClient(invalidConfig, &auth.User{ID: "invalid!", Groups: []string{"allowed-reader"}}); err == nil {
++		t.Fatal("invalid session identity was accepted")
++	}
++	if invalidConfig.Impersonate.UserName != "" || len(invalidConfig.Impersonate.Groups) != 0 || invalidConfig.BearerToken != "" {
++		t.Fatal("invalid identity received impersonation headers or service-account credentials")
++	}
++}

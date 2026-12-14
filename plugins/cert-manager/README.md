@@ -66,6 +66,13 @@ A request that arrives without credentials is answered `401`.
 | `CERT_MANAGER_ENABLE_IPV4` | `true` | Probe hostnames over IPv4 (`tcp4`). |
 | `CERT_MANAGER_ENABLE_IPV6` | `true` | Probe hostnames over IPv6 (`tcp6`). |
 | `USE_SERVICE_ACCOUNT_TOKEN` | `false` | Read the Kubernetes API with the pod's own mounted ServiceAccount token instead of the credentials console forwarded. Chart value `useServiceAccountToken`, which also renders the ClusterRole/Binding the backend then needs. Forwarded `Impersonate-*` headers are ignored in this mode, never combined with this plugin's token. |
+| `EXPIRY_CRITICAL_REMAINING` / `--expiry-critical-remaining` | empty (off) | A Certificate whose `status.notAfter` is closer than this (`720h`, `30d`, `1d12h`) turns critical: its Ready bubble is red and reads *Expiring* (*Expired* once past). Chart value `expiry.criticalRemaining`. |
+| `EXPIRY_CRITICAL_DATES` / `--expiry-critical-dates` | empty (off) | Days of the year on which an expiring Certificate is critical, as `day.month.` or `day.month.-day.month.` entries, e.g. `15.10.-31.12.,1.1.-15.1.,1.5.`. Ranges are inclusive, may wrap the new year, and match `notAfter` in UTC. Chart value `expiry.criticalDates`. |
+| `EXPIRY_CRITICAL_DATES_GRACE` / `--expiry-critical-dates-grace` | `30d` | A Certificate expiring on a critical date stays ok until it is this close to `notAfter`, then turns critical. `0` means critical from issuance. Chart value `expiry.criticalDatesGrace`. |
+
+The expiry settings are served at `/config.json` and evaluated by the frontend; a malformed value
+stops the backend at startup. All list views sort by clicking a column header (Name, Namespace and
+Created always; Certificates also by Ready/expiry severity).
 
 Every certificate check (`certinspect`/`inspect`) probes a hostname over both address families
 independently and reports `ipv4Connected`/`ipv6Connected` plus a per-family breakdown when the two

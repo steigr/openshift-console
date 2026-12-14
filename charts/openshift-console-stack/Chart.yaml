@@ -1,7 +1,7 @@
 apiVersion: v2
 name: openshift-console-stack
 description: >-
-  Umbrella chart rolling out the OpenShift web console (charts/openshift-console)
+  Chart rolling out the OpenShift web console (charts/openshift-console)
   together with this repo's dynamic plugins and the openshift-synchronizer, each
   switched on or off by its own <key>.enabled value. An enabled plugin registers
   itself with the console (BRIDGE_PLUGINS, BRIDGE_PLUGIN_PROXY,
@@ -12,7 +12,7 @@ description: >-
   (charts/openshift-console-crds) stay a release of their own: a release cannot
   create a CRD and objects of that kind at once.
 type: application
-version: 0.1.0
+version: 0.2.0
 appVersion: "release-4.22"
 # Vendored from this checkout by `helm dependency build` (file://), so the
 # published chart always carries the subcharts of the same commit. The lower
@@ -104,6 +104,14 @@ dependencies:
     import-values:
       - child: consoleRegistration
         parent: console.pluginRegistry.kubevirt
+  - name: console-assessment-plugin
+    version: ">=0.1.0"
+    repository: file://../../plugins/assessment/charts/console-assessment-plugin
+    alias: assessment
+    condition: assessment.enabled
+    import-values:
+      - child: consoleRegistration
+        parent: console.pluginRegistry.assessment
   - name: openshift-synchronizer
     version: ">=0.5.0"
     repository: file://../../plugins/openshift-synchronizer/charts/openshift-synchronizer

@@ -144,6 +144,38 @@ permission console core's own Node Logs tab requires. Set
 
 ## Backend
 
+### Node journal directory masks
+
+Kubernetes applies the empty, read-only directory masks before `node-logs-api`
+starts. Configure their names relative to `nodeLogsApi.journalctl.usrDir` using
+`nodeLogsApi.journalctl.maskDirs`. The default remains `local`, `share`, `src`,
+`include`, `games`, `sbin`, and `libexec`.
+
+Every target must exist on every eligible node: the runtime cannot create a
+missing target under the read-only host `/usr` mount. Nodes without
+`/usr/games`, for example, need it left out:
+
+```yaml
+nodeLogsApi:
+  journalctl:
+    maskDirs: [local, share, src, include, sbin, libexec]
+```
+
+The chart passes the absolute paths to `NODE_LOGS_MASKED_DIRECTORIES`.
+`node-logs-api` validates that each path is a directory, an actual read-only
+mountpoint, and empty before listening. Invalid masks fail startup explicitly;
+the application does not perform mounts or need additional capabilities.
+For direct invocation, `--masked-directories=/usr/local,/usr/share` overrides
+the environment variable. An explicitly empty environment variable or flag
+disables validation, matching a chart mask list of `[]`.
+
+For non-root journal access, set `nodeLogsApi.journalGroupID` to the actual
+host journal-file group. If older files use another GID, add it under
+`nodeLogsApi.supplementalGroups`. Verify file ownership across every eligible
+node rather than copying another cluster's GID. For example, primary group 23
+with supplemental group 190 keeps the agent non-root with all capabilities
+dropped, without changing host file ownership.
+
 Unlike a typical nginx-based console plugin, this plugin's backend is a
 single static Go binary ([main.go](main.go)) that:
 
@@ -302,6 +334,32 @@ that does not read as its type, leaves the format's usual lookup in place. When
 two columns feed the same slot (time, level or logger), the first one that reads wins, so the
 list doubles as "try this key, then that one". Columns do nothing for `plain`,
 and drop away if the reader switches to a different format.
+
+For example, Log4j2's `JsonLayout` writes records like this one:
+
+```json
+{"timeMillis":1792329063307,"thread":"http-nio-0.0.0.0-9001-exec-9","level":"DEBUG","loggerName":"org.springframework.security.web.FilterChainProxy","message":"Securing GET /actuator/health/liveness","endOfBatch":false,"loggerFqcn":"org.apache.commons.logging.LogAdapter$Log4jLog","threadId":96,"threadPriority":5}
+```
+
+`level` and `message` are among the JSON view's default keys, but `timeMillis`
+is not, so the time column needs a column:
+
+```yaml
+spec:
+  template:
+    metadata:
+      annotations:
+        logs.kubernetes.io/format: app=json:timeMillis=date/epoch-ms,level=log-level,loggerFqcn=abbreviate
+```
+
+The row then shows `13:11:03.307` (UTC; `15:11:03.307` in Europe/Berlin),
+`DEBUG`, `o.a.c.l.LogAdapter$Log4jLog` and the message. The message column has
+no type of its own and always uses the default lookup. `date/epoch-ms` is
+needed because `epoch` would read the value as seconds. `abbreviate` is the
+only way to fill the logger column from a chosen key; `loggerFqcn=string`
+shows the full name as an extra column instead. Without the `loggerFqcn` column,
+the logger column falls back to `loggerName` (`o.s.s.w.FilterChainProxy`), which
+is usually the more useful of the two -- `loggerFqcn` is the logging adapter's class.
 
 The annotation is parsed leniently. A token that is a container's own entry
 (a format name, or anything with a `:`) starts a new container; any other

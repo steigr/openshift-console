@@ -60,6 +60,30 @@ relevant flag off to get core's own terminal back for the duration.
   where literally zero bytes come back, not this one — if commands you run don't do anything and
   nothing appears in `kubectl logs` beyond `idle phase, waiting for kubectl exec`, this is why.
 
+## Node terminal: private image pull credentials
+
+Set the terminal chart's top-level `imagePullSecrets`:
+
+```yaml
+imagePullSecrets:
+  - name: registry-credentials
+```
+
+The chart includes those references in the `node-terminal` ConfigMap's pod spec.
+The plugin creates each debug pod in a new `openshift-debug-*` namespace, so it
+copies the referenced registry Secrets from `openshift-console` into that
+namespace before creating the pod. Only registry credential data and type are
+copied, not owner references, replication annotations or unrelated data. Namespace
+cleanup removes these temporary copies along with the debug pod.
+
+These API calls use the logged-in user's credentials through console's Kubernetes
+proxy. Node-terminal users need permission to get the referenced source Secrets
+and create Secrets in the debug namespace, in addition to their existing debug
+permissions. Missing credentials or permission failures stop setup explicitly;
+the plugin never falls back to a public image or a backend ServiceAccount.
+Only `kubernetes.io/dockerconfigjson` and legacy `kubernetes.io/dockercfg`
+Secrets are accepted.
+
 ## Node terminal: ephemeral account identity
 
 Each Node Terminal session gets its own ephemeral host account, created by the shim

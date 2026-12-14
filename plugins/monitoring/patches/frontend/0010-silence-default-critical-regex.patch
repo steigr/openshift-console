@@ -1,0 +1,15 @@
+diff --git a/web/src/components/alerting/SilenceForm.tsx b/web/src/components/alerting/SilenceForm.tsx
+index 1b25948..076de55 100644
+--- a/web/src/components/alerting/SilenceForm.tsx
++++ b/web/src/components/alerting/SilenceForm.tsx
+@@ -191,7 +191,9 @@ const SilenceForm_: FC<SilenceFormProps> = ({ defaults, Info, title, isNamespace
+   const [matchers, setMatchers] = useState<Array<Matcher>>(
+     (isPageNamespaceLocked
+       ? (defaults.matchers as Matcher[])?.filter((matcher) => matcher.name !== 'namespace')
+-      : defaults.matchers) ?? [{ isRegex: false, isEqual: true, name: '', value: '' }],
++      : defaults.matchers) ?? [
++        { isRegex: true, isEqual: true, name: 'severity', value: 'critical' },
++      ],
+   );
+ 
+   const [startsAt, setStartsAt] = useState(defaults.startsAt ?? formatSilenceDate(now));

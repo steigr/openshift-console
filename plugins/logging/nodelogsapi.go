@@ -46,18 +46,36 @@ var cursorRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9=;:._-]{0,511}$`)
 var journalctlPath string
 
 func newNodeLogsAPICommand() *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "node-logs-api",
 		Short: "Serve systemd journal logs from the local node",
 		Args:  cobra.NoArgs,
 		RunE:  runNodeLogsAPI,
 	}
+	cmd.Flags().StringSlice("masked-directories", defaultMaskedDirectories, "Read-only empty directory mounts to validate (overridden by NODE_LOGS_MASKED_DIRECTORIES unless the flag is set)")
+	return cmd
 }
 
-func runNodeLogsAPI(_ *cobra.Command, _ []string) error {
+func runNodeLogsAPI(cmd *cobra.Command, _ []string) error {
+	masked, err := configuredMaskedDirectories(cmd)
+	if err != nil {
+		return err
+	}
+	if len(masked) > 0 {
+		mounts, err := os.Open("/proc/self/mountinfo")
+		if err != nil {
+			return fmt.Errorf("reading directory masks: %w", err)
+		}
+		err = validateMaskedDirectories(masked, mounts)
+		mounts.Close()
+		if err != nil {
+			return fmt.Errorf("invalid directory masks: %w", err)
+		}
+	}
+	log.Printf("validated masked directories: %v", masked)
 	journalctlPath = api.GetEnv("JOURNALCTL_BIN", "/usr/bin/journalctl")
 	if st, err := os.Stat(journalctlPath); err != nil || st.IsDir() {
-		log.Fatalf("journalctl not found at %s (mount it via nodeLogsApi.journalctl.bin)", journalctlPath)
+		return fmt.Errorf("journalctl not found at %s (mount it via nodeLogsApi.journalctl.bin)", journalctlPath)
 	}
 
 	mux := http.NewServeMux()
@@ -133,8 +151,10 @@ func parseJournalQuery(r *http.Request) (q journalQuery, err error) {
 
 // journalArgs builds the journalctl command line for a parsed request.
 func journalArgs(query journalQuery) []string {
-	// -W: omit the hostname field.
-	args := []string{"--no-pager", "--utc", "-W"}
+	// --no-hostname: omit the hostname field. Not -W: that short alias only
+	// exists in recent systemd releases (journalctl 255 on Ubuntu 24.04 and
+	// Azure Linux 3 rejects it), while the long form dates back to systemd 230.
+	args := []string{"--no-pager", "--utc", "--no-hostname"}
 	switch {
 	case query.beforeCursor != "":
 		// Paging back: start at the cursor and walk backwards from it. The

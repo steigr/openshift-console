@@ -1,0 +1,67 @@
+diff --git a/pkg/server/server.go b/pkg/server/server.go
+--- a/pkg/server/server.go
++++ b/pkg/server/server.go
+@@ -430,7 +430,12 @@
+ 		}
+ 		return
+ 	}
+-	decoded, err := base64.StdEncoding.DecodeString(user.ID)
++	// Dex subjects use unpadded base64url; retain standard base64 compatibility.
++	subject := strings.TrimRight(user.ID, "=")
++	decoded, err := base64.RawURLEncoding.DecodeString(subject)
++	if err != nil {
++		decoded, err = base64.RawStdEncoding.DecodeString(subject)
++	}
+ 	if err != nil {
+ 		return
+ 	}
+diff --git a/pkg/server/oidc_subject_test.go b/pkg/server/oidc_subject_test.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/server/oidc_subject_test.go
+@@ -0,0 +1,45 @@
++package server
++
++import (
++	"encoding/base64"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/openshift/console/pkg/auth"
++)
++
++func TestInjectImpersonateUserHeaderOIDCSubject(t *testing.T) {
++	oldEnabled, oldIdentifier := serviceAccountTokenAuth, preferredUserIdentifier
++	t.Cleanup(func() {
++		serviceAccountTokenAuth, preferredUserIdentifier = oldEnabled, oldIdentifier
++	})
++	serviceAccountTokenAuth = true
++	preferredUserIdentifier = "object-id"
++
++	const userID = "12345678-1234-5678-9abc-123456789abc"
++	const dexSubject = "\x0a\x24" + userID + "\x12\x07default"
++	const alphabetSubject = "\x0a\x24" + userID + "\x12\x08default>"
++	tests := []struct {
++		name    string
++		subject string
++		want    string
++	}{
++		{"dex unpadded base64url", base64.RawURLEncoding.EncodeToString([]byte(dexSubject)), userID},
++		{"padded base64url", base64.URLEncoding.EncodeToString([]byte(dexSubject)), userID},
++		{"unpadded base64", base64.RawStdEncoding.EncodeToString([]byte(dexSubject)), userID},
++		{"padded base64", base64.StdEncoding.EncodeToString([]byte(dexSubject)), userID},
++		{"url alphabet", base64.RawURLEncoding.EncodeToString([]byte(alphabetSubject)), userID},
++		{"standard alphabet", base64.StdEncoding.EncodeToString([]byte(alphabetSubject)), userID},
++		{"invalid encoding", "!", ""},
++		{"short decoded identity", base64.RawURLEncoding.EncodeToString([]byte("abc")), ""},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			r := httptest.NewRequest("GET", "/api/kubernetes/api/v1/namespaces", nil)
++			injectImpersonateUserHeader(r, &auth.User{ID: tt.subject, Username: "Alice"})
++			if got := r.Header.Get("Impersonate-User"); got != tt.want {
++				t.Errorf("Impersonate-User = %q, want %q", got, tt.want)
++			}
++		})
++	}
++}

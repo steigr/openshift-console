@@ -1,0 +1,106 @@
+diff --git a/pkg/proxy/proxy.go b/pkg/proxy/proxy.go
+--- a/pkg/proxy/proxy.go
++++ b/pkg/proxy/proxy.go
+@@ -8,6 +8,7 @@
+ 	"net/http"
+ 	"net/http/httputil"
+ 	"net/url"
++	"slices"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -245,7 +246,9 @@
+ 	for key, value := range r.Header {
+ 		if key != "Sec-Websocket-Protocol" {
+ 			// Do not proxy the subprotocol to the API server because k8s does not understand what we're sending
+-			proxiedHeader.Set(key, r.Header.Get(key))
++			for _, value := range r.Header.Values(key) {
++				proxiedHeader.Add(key, value)
++			}
+ 			continue
+ 		}
+ 
+@@ -289,7 +292,7 @@
+ 	}
+ 
+ 	// Add system:authenticated when impersonating groups
+-	if len(proxiedHeader["Impersonate-Group"]) > 0 {
++	if len(proxiedHeader["Impersonate-Group"]) > 0 && !slices.Contains(proxiedHeader.Values("Impersonate-Group"), "system:authenticated") {
+ 		proxiedHeader.Add("Impersonate-Group", "system:authenticated")
+ 	}
+ 
+diff --git a/pkg/proxy/websocket_groups_test.go b/pkg/proxy/websocket_groups_test.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/proxy/websocket_groups_test.go
+@@ -0,0 +1,70 @@
++package proxy
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"testing"
++	"time"
++
++	"github.com/gorilla/websocket"
++)
++
++func TestWebsocketPreservesAllImpersonationGroups(t *testing.T) {
++	groups := make(chan []string, 1)
++	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		groups <- r.Header.Values("Impersonate-Group")
++		if r.Header.Get("Impersonate-User") == "" {
++			http.Error(w, "groups require a user", http.StatusForbidden)
++			return
++		}
++		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
++		conn, err := upgrader.Upgrade(w, r, nil)
++		if err == nil {
++			conn.Close()
++		}
++	}))
++	defer backend.Close()
++	endpoint, err := url.Parse(backend.URL)
++	if err != nil {
++		t.Fatal(err)
++	}
++	frontend := httptest.NewServer(NewProxy(&Config{Endpoint: endpoint, Origin: "https://console.example.com"}))
++	defer frontend.Close()
++	headers := http.Header{
++		"Origin":            {"https://console.example.com"},
++		"Impersonate-User":  {"alice"},
++		"Impersonate-Group": {"readers", "administrators"},
++	}
++	conn, _, err := websocket.DefaultDialer.Dial(toWSScheme(frontend.URL), headers)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	select {
++	case got := <-groups:
++		for _, want := range []string{"readers", "administrators", "system:authenticated"} {
++			count := 0
++			for _, group := range got {
++				if group == want {
++					count++
++				}
++			}
++			if count != 1 {
++				t.Fatalf("backend received %v; want one separate header for %s", got, want)
++			}
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("backend did not receive websocket handshake")
++	}
++	invalid := headers.Clone()
++	invalid.Del("Impersonate-User")
++	rejected, response, err := websocket.DefaultDialer.Dial(toWSScheme(frontend.URL), invalid)
++	if err == nil {
++		rejected.Close()
++		t.Fatal("group-only impersonation was accepted")
++	}
++	if response == nil || response.StatusCode != http.StatusForbidden {
++		t.Fatalf("group-only impersonation response = %v, want 403", response)
++	}
++}

@@ -1,0 +1,256 @@
+diff --git a/cmd/bridge/config/auth/authoptions.go b/cmd/bridge/config/auth/authoptions.go
+index d2e75f4d..1a79e0a4 100644
+--- a/cmd/bridge/config/auth/authoptions.go
++++ b/cmd/bridge/config/auth/authoptions.go
+@@ -63,6 +63,10 @@ type AuthOptions struct {
+ 	// PluginImpersonation extends ServiceAccountToken to the requests console
+ 	// proxies to plugin backends.
+ 	PluginImpersonation bool
++	// OIDCTokenPassthrough makes the session use the upstream access token
++	// the IdP (dex) returns in the passthrough_* token response fields as the
++	// user's bearer token instead of the id_token.
++	OIDCTokenPassthrough bool
+ }
+ 
+ type CompletedOptions struct {
+@@ -91,6 +95,7 @@ type completedOptions struct {
+ 	KubeAdminGroupName      string
+ 	OIDCDebugLogs           bool
+ 	PluginImpersonation     bool
++	OIDCTokenPassthrough    bool
+ }
+ 
+ func NewAuthOptions() *AuthOptions {
+@@ -118,6 +123,7 @@ func (c *AuthOptions) AddFlags(fs *flag.FlagSet) {
+ 	fs.StringVar(&c.OIDCExcludeGroupMatcher, "user-auth-oidc-exclude-group-matcher", "", "Regular expression deny-list: groups matching this pattern are never forwarded as Impersonate-Group headers.")
+ 	fs.StringVar(&c.KubeAdminGroupName, "user-auth-kubeadmin-group-name", "-KubeAdmin", "Group-name suffix used to detect a cluster-admin-equivalent user when the OpenShift user.openshift.io/v1 API is unavailable.")
+ 	fs.BoolVar(&c.OIDCDebugLogs, "user-auth-oidc-debug-logs", false, "Enable verbose OIDC login/refresh flow debug logging (backend klog + frontend browser console), independent of -v verbosity.")
++	fs.BoolVar(&c.OIDCTokenPassthrough, "user-auth-oidc-token-passthrough", false, "Use the upstream access token that the OIDC provider (dex) returns in the passthrough_access_token token response field, instead of the id_token, as the user's bearer token for the k8s API. Adds the offline_access and token_passthrough scopes. Fails the login if the provider does not return the token. Requires --user-auth=oidc; cannot be combined with --user-auth-service-account-token.")
+ 	fs.BoolVar(&c.PluginImpersonation, "plugin-impersonation", false, "Authenticate the requests console proxies to plugin backends (/api/plugins/ and the --plugin-proxy routes that ask to be authorized) the same way as k8s API requests: with the in-cluster service account token and session-derived Impersonate-User/-Group headers, so a plugin backend can act as the logged-in user. Client-requested impersonation is refused. Requires --user-auth-service-account-token; without this flag plugin backends receive the user's own token.")
+ }
+ 
+@@ -170,6 +176,7 @@ func (c *AuthOptions) Complete() (*CompletedOptions, error) {
+ 		KubeAdminGroupName:       c.KubeAdminGroupName,
+ 		OIDCDebugLogs:            c.OIDCDebugLogs,
+ 		PluginImpersonation:      c.PluginImpersonation,
++		OIDCTokenPassthrough:     c.OIDCTokenPassthrough,
+ 	}
+ 
+ 	if len(c.IssuerURL) > 0 {
+@@ -246,6 +253,15 @@ func (c *AuthOptions) Validate() []error {
+ 		}
+ 	}
+ 
++	if c.OIDCTokenPassthrough {
++		if c.AuthType != flagvalues.AuthTypeOIDC {
++			errs = append(errs, flags.NewInvalidFlagError("user-auth-oidc-token-passthrough", "can only be used with --user-auth=\"oidc\""))
++		}
++		if c.ServiceAccountToken {
++			errs = append(errs, flags.NewInvalidFlagError("user-auth-oidc-token-passthrough", "cannot be used with --user-auth-service-account-token"))
++		}
++	}
++
+ 	switch c.AuthType {
+ 	case flagvalues.AuthTypeOIDC, flagvalues.AuthTypeOpenShift:
+ 	default:
+@@ -271,6 +287,7 @@ func (c *completedOptions) ApplyTo(
+ 	auth.SetKubeAdminGroupName(c.KubeAdminGroupName)
+ 	oauth2.SetDebugLogging(c.OIDCDebugLogs)
+ 	sessions.SetDebugLogging(c.OIDCDebugLogs)
++	sessions.SetTokenPassthrough(c.OIDCTokenPassthrough)
+ 	srv.OIDCDebugLogs = c.OIDCDebugLogs
+ 	if c.PluginImpersonation && !c.ServiceAccountToken {
+ 		klog.Warning("--plugin-impersonation has no effect without --user-auth-service-account-token")
+@@ -367,6 +384,9 @@ func (c *completedOptions) getAuthenticator(
+ 		// (c.ExtraScopes) alongside the ones an operator already configures
+ 		// there -- no separate env-var escape hatch.
+ 		scopes = appendUnique(append([]string{}, c.ExtraScopes...), "openid", "email", "profile", "groups", "offline_access")
++		if c.OIDCTokenPassthrough {
++			scopes = appendUnique(scopes, "token_passthrough")
++		}
+ 		klog.Infof("Using the following OIDC scopes: %v", scopes)
+ 
+ 	}
+diff --git a/pkg/auth/sessions/loginstate.go b/pkg/auth/sessions/loginstate.go
+index 206b4245..889872c5 100644
+--- a/pkg/auth/sessions/loginstate.go
++++ b/pkg/auth/sessions/loginstate.go
+@@ -33,6 +33,59 @@ type LoginState struct {
+ 	rawToken       string
+ 	refreshToken   string
+ 	refreshTokenID string // Small reference ID for the refresh token (stored in cookie)
++
++	// passthroughToken is the upstream access token the IdP returned in the
++	// passthrough_access_token field; set only when token passthrough is on.
++	passthroughToken string
++}
++
++var tokenPassthroughEnabled bool
++
++// SetTokenPassthrough makes sessions use the IdP's passthrough_access_token
++// as the user's bearer token instead of the id_token.
++func SetTokenPassthrough(enabled bool) {
++	tokenPassthroughEnabled = enabled
++}
++
++// passthroughFromToken extracts passthrough_access_token and its lifetime from
++// a token response. It never falls back to another token: a missing or empty
++// field is an error.
++func passthroughFromToken(token *oauth2.Token, now time.Time) (string, time.Time, error) {
++	at, _ := token.Extra("passthrough_access_token").(string)
++	if at == "" {
++		return "", time.Time{}, errors.New("token response did not have a passthrough_access_token field")
++	}
++
++	var seconds float64
++	switch v := token.Extra("passthrough_expires_in").(type) {
++	case float64:
++		seconds = v
++	case json.Number:
++		f, err := v.Float64()
++		if err != nil {
++			return "", time.Time{}, fmt.Errorf("invalid passthrough_expires_in: %w", err)
++		}
++		seconds = f
++	case int64:
++		seconds = float64(v)
++	case int:
++		seconds = float64(v)
++	default:
++		return "", time.Time{}, errors.New("token response did not have a passthrough_expires_in field")
++	}
++	if seconds <= 0 {
++		return "", time.Time{}, errors.New("token response has a non-positive passthrough_expires_in")
++	}
++
++	return at, now.Add(time.Duration(seconds * float64(time.Second))), nil
++}
++
++// earliest returns the earlier of the id_token expiry and the passthrough token expiry.
++func earliest(a, b time.Time) time.Time {
++	if b.Before(a) {
++		return b
++	}
++	return a
+ }
+ 
+ type LoginJSON struct {
+@@ -97,7 +150,17 @@ func newLoginState(tokenVerifier IDTokenVerifier, token *oauth2.Token) (*LoginSt
+ 		name:         tokenClaims.Name,
+ 		groups:       tokenClaims.Groups,
+ 	}
+-	ls.updateExpiry(tokenClaims.Expiry)
++	exp := time.Time(tokenClaims.Expiry)
++	if tokenPassthroughEnabled {
++		at, atExp, err := passthroughFromToken(token, ls.now())
++		if err != nil {
++			debugf("newLoginState: %v", err)
++			return nil, err
++		}
++		ls.passthroughToken = at
++		exp = earliest(exp, atExp)
++	}
++	ls.updateExpiry(jsonTime(exp))
+ 	debugf("newLoginState: built session sub=%q name=%q email=%q groups=%d has_refresh=%t exp=%s rotate_at=%s",
+ 		tokenClaims.Subject, tokenClaims.Name, tokenClaims.Email, len(tokenClaims.Groups), token.RefreshToken != "", ls.exp.Format(time.RFC3339), ls.rotateAt.Format(time.RFC3339))
+ 
+@@ -152,13 +215,26 @@ func (ls *LoginState) UpdateTokens(verifier IDTokenVerifier, tokenResponse *oaut
+ 		return fmt.Errorf("the new token's subject does not match the old one")
+ 	}
+ 
++	exp := time.Time(tokenClaims.Expiry)
++	var passthroughToken string
++	if tokenPassthroughEnabled {
++		at, atExp, err := passthroughFromToken(tokenResponse, ls.now())
++		if err != nil {
++			debugf("UpdateTokens: %v", err)
++			return err
++		}
++		passthroughToken = at
++		exp = earliest(exp, atExp)
++	}
++
+ 	ls.rawToken = rawIDToken
++	ls.passthroughToken = passthroughToken
+ 	// See the comment in the verifier==nil branch above: preserve the existing
+ 	// refresh token when the IdP doesn't send a new one on this refresh.
+ 	if tokenResponse.RefreshToken != "" {
+ 		ls.refreshToken = tokenResponse.RefreshToken
+ 	}
+-	ls.updateExpiry(tokenClaims.Expiry)
++	ls.updateExpiry(jsonTime(exp))
+ 	debugf("UpdateTokens: session rotated sub=%q exp=%s rotate_at=%s", ls.userID, ls.exp.Format(time.RFC3339), ls.rotateAt.Format(time.RFC3339))
+ 
+ 	return nil
+@@ -184,6 +260,9 @@ func (ls *LoginState) CompareExpiry(other *LoginState) int {
+ }
+ 
+ func (ls *LoginState) AccessToken() string {
++	if ls.passthroughToken != "" {
++		return ls.passthroughToken
++	}
+ 	return ls.rawToken
+ }
+ 
+diff --git a/pkg/auth/sessions/passthrough_test.go b/pkg/auth/sessions/passthrough_test.go
+new file mode 100644
+index 00000000..163a7940
+--- /dev/null
++++ b/pkg/auth/sessions/passthrough_test.go
+@@ -0,0 +1,56 @@
++package sessions
++
++import (
++	"encoding/json"
++	"fmt"
++	"testing"
++	"time"
++
++	"golang.org/x/oauth2"
++)
++
++func TestTokenPassthrough(t *testing.T) {
++	tokenPassthroughEnabled = true
++	defer func() { tokenPassthroughEnabled = false }()
++
++	idExp := time.Now().Add(time.Hour).Unix()
++	claims := fmt.Sprintf(`{"sub":"user-id","email":"a@example.com","exp":%d}`, idExp)
++
++	mk := func(extra map[string]interface{}) *oauth2.Token {
++		extra["id_token"] = createTestIDToken(claims)
++		return (&oauth2.Token{AccessToken: "dex-access"}).WithExtra(extra)
++	}
++
++	tests := []struct {
++		name    string
++		extra   map[string]interface{}
++		wantErr bool
++		wantExp time.Duration
++	}{
++		{"missing field", map[string]interface{}{}, true, 0},
++		{"missing expiry", map[string]interface{}{"passthrough_access_token": "aks"}, true, 0},
++		{"passthrough shorter", map[string]interface{}{"passthrough_access_token": "aks", "passthrough_expires_in": float64(600)}, false, 600 * time.Second},
++		{"json number", map[string]interface{}{"passthrough_access_token": "aks", "passthrough_expires_in": json.Number("300")}, false, 300 * time.Second},
++		{"id token shorter", map[string]interface{}{"passthrough_access_token": "aks", "passthrough_expires_in": float64(7200)}, false, time.Hour},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			ls, err := newLoginState(newTestVerifier(claims), mk(tc.extra))
++			if (err != nil) != tc.wantErr {
++				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
++			}
++			if err != nil {
++				return
++			}
++			if ls.AccessToken() != "aks" {
++				t.Errorf("AccessToken = %q, want passthrough token", ls.AccessToken())
++			}
++			if ls.rawToken != createTestIDToken(claims) {
++				t.Errorf("rawToken = %q, want id token", ls.rawToken)
++			}
++			if d := time.Until(ls.exp) - tc.wantExp; d > 5*time.Second || d < -5*time.Second {
++				t.Errorf("exp off by %v", d)
++			}
++		})
++	}
++}

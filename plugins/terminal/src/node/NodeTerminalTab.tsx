@@ -11,7 +11,8 @@ import {
 import type { K8sResourceCommon, PageComponentProps } from '@openshift-console/dynamic-plugin-sdk';
 
 import { getCurrentUsername, sanitizeUsername } from './currentUser';
-import { getDebugPod } from './debugPod';
+import { DEFAULT_CONFIGMAP_NAMESPACE, getDebugPod } from './debugPod';
+import { copyDebugImagePullSecrets } from './imagePullSecrets';
 import { NamespaceModel, PodModel } from './models';
 import type { NodeKind, PodKind } from './types';
 import { execURL, ExecChannel } from '../shared/exec';
@@ -80,6 +81,7 @@ export const NodeTerminalTab: FC<PageComponentProps<NodeKind>> = ({ obj: node })
       return undefined;
     }
     let namespace: K8sResourceCommon | undefined;
+    let cancelled = false;
     const deleteNamespace = async (ns: string) => {
       try {
         await k8sDelete({ model: NamespaceModel, resource: { metadata: { name: ns } } });
@@ -116,19 +118,32 @@ export const NodeTerminalTab: FC<PageComponentProps<NodeKind>> = ({ obj: node })
         if (!debugNamespace) {
           throw new Error('Debug namespace was created without a name.');
         }
+        if (cancelled) {
+          await deleteNamespace(debugNamespace);
+          return;
+        }
         const name = `${nodeName.replace(/\./g, '-')}-debug`;
         const currentUsername = await getCurrentUsername();
         const requestedUsername = currentUsername ? sanitizeUsername(currentUsername) : '';
         const podToCreate = await getDebugPod(name, debugNamespace, node, requestedUsername || undefined);
         // wait for the namespace to be ready
         await new Promise((resolve) => setTimeout(resolve, 1000));
+        if (cancelled) {
+          return;
+        }
+        await copyDebugImagePullSecrets(podToCreate, DEFAULT_CONFIGMAP_NAMESPACE);
+        if (cancelled) {
+          return;
+        }
         const debugPod = await k8sCreate({ model: PodModel, data: podToCreate });
-        if (debugPod) {
+        if (debugPod && !cancelled) {
           setPodName(name);
           setPodNamespace(debugNamespace);
         }
       } catch (e) {
-        setErrorMessage(e instanceof Error ? e.message : String(e));
+        if (!cancelled) {
+          setErrorMessage(e instanceof Error ? e.message : String(e));
+        }
         if (namespace?.metadata?.name) {
           deleteNamespace(namespace!.metadata!.name);
         }
@@ -137,6 +152,7 @@ export const NodeTerminalTab: FC<PageComponentProps<NodeKind>> = ({ obj: node })
     createDebugPod();
     window.addEventListener('beforeunload', closeTab);
     return () => {
+      cancelled = true;
       execRef.current?.destroy();
       if (namespace?.metadata?.name) {
         deleteNamespace(namespace!.metadata!.name);

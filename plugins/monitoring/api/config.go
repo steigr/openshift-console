@@ -49,6 +49,7 @@ func loadPluginConfig() PluginConfig {
 func init() {
 	Register(func(mux *http.ServeMux) {
 		mux.HandleFunc("/config.json", configHandler)
+		mux.HandleFunc("/api/plugins/monitoring/config.json", configHandler)
 	})
 }
 

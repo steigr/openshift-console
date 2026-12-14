@@ -1,0 +1,36 @@
+diff --git a/web/src/components/targets-page.tsx b/web/src/components/targets-page.tsx
+index 3d7d1a4..3c0d210 100644
+--- a/web/src/components/targets-page.tsx
++++ b/web/src/components/targets-page.tsx
+@@ -377,6 +377,22 @@ const Details: FC<DetailsProps> = ({ loaded, loadError, targets }) => {
+   );
+ };
+ 
++const ENDPOINT_MAX_LENGTH = 50;
++
++const truncateEndpoint = (scrapeUrl: string): string =>
++  scrapeUrl?.length > ENDPOINT_MAX_LENGTH
++    ? `${scrapeUrl.slice(0, ENDPOINT_MAX_LENGTH - 3)}...`
++    : scrapeUrl;
++
++const EndpointLink: FC<{ scrapeUrl: string }> = ({ scrapeUrl }) => {
++  const link = <Link to={`${btoa(scrapeUrl)}`}>{truncateEndpoint(scrapeUrl)}</Link>;
++  return scrapeUrl?.length > ENDPOINT_MAX_LENGTH ? (
++    <Tooltip content={scrapeUrl}>{link}</Tooltip>
++  ) : (
++    link
++  );
++};
++
+ type ListPageProps = {
+   loaded: boolean;
+   loadError: string;
+@@ -442,7 +458,7 @@ const ListPage: FC<ListPageProps> = ({ loaded, loadError, targets }) => {
+       return {
+         row: [
+           {
+-            cell: <Link to={`${btoa(sortedTarget?.scrapeUrl)}`}>{sortedTarget?.scrapeUrl}</Link>,
++            cell: <EndpointLink scrapeUrl={sortedTarget?.scrapeUrl} />,
+           },
+           {
+             cell: (

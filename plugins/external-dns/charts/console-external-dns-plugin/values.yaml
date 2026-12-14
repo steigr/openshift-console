@@ -108,6 +108,14 @@ resolver: "1.1.1.1"
 # `heritage=external-dns,external-dns/owner=default`). A DNS name is
 # considered "managed" when its TXT record contains this marker.
 txtHeritageMarker: "heritage=external-dns"
+# The --txt-prefix / --txt-suffix values (EXTERNAL_DNS_TXT_PREFIX/_SUFFIX) of
+# the external-dns instances whose registry TXT claims should be recognized,
+# one entry per instance. `%{record_type}` is expanded like external-dns does.
+# The unaffixed layout is always checked too.
+txtPrefixes: []
+txtSuffixes: []
+# The --txt-wildcard-replacement of those instances, if any.
+txtWildcardReplacement: ""
 
 # This section builds out the ConsolePlugin custom resource that registers
 # this plugin with the OpenShift console.

@@ -1,0 +1,37 @@
+suite: Custom console artwork
+templates:
+  - deployment.yaml
+tests:
+  - it: retains built-in branding when no logo ConfigMap is configured
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name=="BRIDGE_CUSTOM_LOGO_FILES")]
+      - notExists:
+          path: spec.template.spec.containers[0].volumeMounts[?(@.name=="logo")]
+  - it: selects the mounted logo for light and dark mastheads
+    set:
+      config.logoConfigMapName: console-branding
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name=="BRIDGE_CUSTOM_LOGO_FILES")].value
+          value: Light=/opt/bridge/static/assets/logo.svg,Dark=/opt/bridge/static/assets/logo.svg
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[?(@.name=="logo")].mountPath
+          value: /opt/bridge/static/assets/logo.svg
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[?(@.name=="logo")].readOnly
+          value: true
+      - equal:
+          path: spec.template.spec.volumes[?(@.name=="logo")].configMap.name
+          value: console-branding
+  - it: keeps the selected file and mount in sync for a custom public directory
+    set:
+      config.logoConfigMapName: console-branding
+      config.publicDir: /custom/static/
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env[?(@.name=="BRIDGE_CUSTOM_LOGO_FILES")].value
+          value: Light=/custom/static/assets/logo.svg,Dark=/custom/static/assets/logo.svg
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[?(@.name=="logo")].mountPath
+          value: /custom/static/assets/logo.svg

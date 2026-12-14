@@ -115,6 +115,7 @@ colorScheme:
 consolePlugin:
   create: false
   displayName: "Logging console plugin"
+  basePath: /api/plugins/logging/
 
 # This is for setting Kubernetes Annotations to a Pod.
 # For more information checkout: https://kubernetes.io/docs/concepts/overview/working-with-objects/annotations/
@@ -201,7 +202,10 @@ nodeLogsApi:
     # (mounts are applied in the order listed, per the OCI runtime spec, so
     # a later mount nested under an earlier one shadows it) -- their host
     # contents are simply invisible inside the container despite /usr being
-    # mounted wholesale. Remove an entry here if it turns out to be needed.
+    # mounted wholesale. Every listed directory must already exist on every
+    # node: the runtime cannot create a missing mountpoint inside read-only
+    # /usr. Remove entries absent on your nodes or needed by journalctl.
+    # The same list is passed to node-logs-api for fail-closed startup validation.
     maskDirs:
       - local
       - share
@@ -227,6 +231,9 @@ nodeLogsApi:
   # no capabilities at all -- but only once you've confirmed the value is
   # the same across your whole node fleet.
   journalGroupID: 0
+  # Additional journal-file groups for nodes retaining files from an older GID.
+  # Does not grant capabilities or change ownership of host files.
+  supplementalGroups: []
   # Run on all nodes, including control-plane.
   tolerations:
     - operator: Exists

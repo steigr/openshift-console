@@ -1,13 +1,16 @@
 ARG ALPINE_VERSION=3.23.4
-FROM alpine:${ALPINE_VERSION} AS alpine
+FROM alpine:${ALPINE_VERSION} AS alpine-base
 
-FROM alpine AS assets
+# Upgrade here so the final image, not just the build stage, gets the fixed libssl/libcrypto.
+FROM alpine-base AS alpine
 
 ARG ALPINE_REMOTE=https://dl-cdn.alpinelinux.org/alpine/
 RUN cp /etc/apk/repositories /tmp/repositories \
  && trap 'mv /tmp/repositories /etc/apk/repositories' EXIT \
  && sed -e "s#https://dl-cdn.alpinelinux.org/alpine/#$ALPINE_REMOTE#" -i /etc/apk/repositories \
  && apk upgrade --no-cache
+
+FROM alpine AS assets
 
 ARG ALPINE_REMOTE=https://dl-cdn.alpinelinux.org/alpine/
 RUN cp /etc/apk/repositories /tmp/repositories \

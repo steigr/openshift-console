@@ -2,6 +2,10 @@ include config.mk
 
 SHELL := /bin/bash
 
+# Container CLI for the multi-arch terminal-shim targets: docker (buildx) by
+# default, DOCKER_CMD=podman to build and push the manifest list with podman.
+DOCKER_CMD ?= docker
+
 CURRENT_BRANCH     := $(shell git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)
 SHORT_COMMIT_HASH  := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 ifeq ($(CURRENT_BRANCH),main)
@@ -52,6 +56,9 @@ TERMINAL_SHIM_TAG                ?= $(TERMINAL_SHIM_IMAGE):$(TAG)
 FILESYSTEM_PLUGIN_DIR            := $(CURDIR)/plugins/filesystem
 FILESYSTEM_PLUGIN_TAG            ?= $(FILESYSTEM_PLUGIN_IMAGE):$(TAG)
 
+ASSESSMENT_PLUGIN_DIR            := $(CURDIR)/plugins/assessment
+ASSESSMENT_PLUGIN_TAG            ?= $(ASSESSMENT_PLUGIN_IMAGE):$(TAG)
+
 OPENSHIFT_SYNCHRONIZER_DIR         := $(CURDIR)/plugins/openshift-synchronizer
 OPENSHIFT_SYNCHRONIZER_TAG         ?= $(OPENSHIFT_SYNCHRONIZER_IMAGE):$(TAG)
 
@@ -68,19 +75,20 @@ OPENSHIFT_SYNCHRONIZER_TAG         ?= $(OPENSHIFT_SYNCHRONIZER_IMAGE):$(TAG)
 	build-terminal push-terminal clean-terminal \
 	build-terminal-shim push-terminal-shim test-terminal-shim clean-terminal-shim \
 	build-filesystem push-filesystem test-filesystem clean-filesystem \
+	build-assessment push-assessment test-assessment clean-assessment \
 	build-openshift-synchronizer push-openshift-synchronizer clean-openshift-synchronizer \
 	print-images
 
 all: build
 
 ## build: build console + all plugin images
-build: build-console build-monitoring build-networking build-kubevirt build-external-secrets build-logging build-external-dns build-cert-manager build-flux build-terminal build-terminal-shim build-filesystem build-openshift-synchronizer
+build: build-console build-monitoring build-networking build-kubevirt build-external-secrets build-logging build-external-dns build-cert-manager build-flux build-terminal build-terminal-shim build-filesystem build-assessment build-openshift-synchronizer
 
 ## push: push console + all plugin images
-push: push-console push-monitoring push-networking push-kubevirt push-external-secrets push-logging push-external-dns push-cert-manager push-flux push-terminal push-terminal-shim push-filesystem push-openshift-synchronizer
+push: push-console push-monitoring push-networking push-kubevirt push-external-secrets push-logging push-external-dns push-cert-manager push-flux push-terminal push-terminal-shim push-filesystem push-assessment push-openshift-synchronizer
 
 ## clean: remove all cloned/patched sources for console + plugins
-clean: clean-console clean-monitoring clean-networking clean-kubevirt clean-external-secrets clean-logging clean-external-dns clean-cert-manager clean-flux clean-terminal clean-terminal-shim clean-filesystem clean-openshift-synchronizer
+clean: clean-console clean-monitoring clean-networking clean-kubevirt clean-external-secrets clean-logging clean-external-dns clean-cert-manager clean-flux clean-terminal clean-terminal-shim clean-filesystem clean-assessment clean-openshift-synchronizer
 
 print-images:
 	@echo "$(CONSOLE_TAG)"
@@ -95,6 +103,7 @@ print-images:
 	@echo "$(TERMINAL_PLUGIN_TAG)"
 	@echo "$(TERMINAL_SHIM_TAG)"
 	@echo "$(FILESYSTEM_PLUGIN_TAG)"
+	@echo "$(ASSESSMENT_PLUGIN_TAG)"
 	@echo "$(OPENSHIFT_SYNCHRONIZER_TAG)"
 
 # --- console ---------------------------------------------------------------
@@ -253,6 +262,24 @@ push-external-dns: build-external-dns
 clean-external-dns:
 	rm -rf $(EXTERNAL_DNS_PLUGIN_DIR)/dist
 
+# --- plugins/assessment --------------------------------------------------------
+
+## build-assessment: build the assessment plugin image (frontend source lives in this repo, no upstream clone)
+build-assessment:
+	docker build --progress=plain --platform=$(PLATFORM) \
+	  --file=$(ASSESSMENT_PLUGIN_DIR)/Dockerfile \
+	  --tag=$(ASSESSMENT_PLUGIN_TAG) $(ASSESSMENT_PLUGIN_DIR)
+
+push-assessment: build-assessment
+	docker push $(ASSESSMENT_PLUGIN_TAG)
+
+## test-assessment: type check and unit tests of the assessment plugin frontend
+test-assessment:
+	cd $(ASSESSMENT_PLUGIN_DIR) && npm ci && npm run lint && npm test
+
+clean-assessment:
+	rm -rf $(ASSESSMENT_PLUGIN_DIR)/dist
+
 # --- plugins/cert-manager ------------------------------------------------------
 
 ## build-cert-manager: build the cert-manager plugin image (frontend+backend source lives in this repo, no upstream clone)
@@ -305,20 +332,40 @@ clean-terminal:
 
 ## test-terminal-shim: run the unit test suite (pure logic only, no privilege needed)
 test-terminal-shim:
-	docker build --progress=plain --platform=linux/amd64 \
+	$(DOCKER_CMD) build --progress=plain --platform=linux/amd64 \
 	  --file=$(TERMINAL_SHIM_DIR)/Dockerfile --target=builder \
 	  $(TERMINAL_SHIM_DIR)
 
 ## build-terminal-shim: multi-arch build validation (no --push, so the result isn't loadable locally -- use `docker buildx build --load --platform=linux/$(ARCH)` for a local single-arch image)
 build-terminal-shim: test-terminal-shim
+ifeq ($(DOCKER_CMD),podman)
+	-$(DOCKER_CMD) manifest rm $(TERMINAL_SHIM_TAG) 2>/dev/null || true
+	-$(DOCKER_CMD) rmi -f $(TERMINAL_SHIM_TAG) 2>/dev/null || true
+	$(DOCKER_CMD) build --progress=plain --platform=$(TERMINAL_SHIM_PLATFORMS) \
+	  --file=$(TERMINAL_SHIM_DIR)/Dockerfile \
+	  --manifest=$(TERMINAL_SHIM_TAG) $(TERMINAL_SHIM_DIR)
+else
 	docker buildx build --progress=plain --platform=$(TERMINAL_SHIM_PLATFORMS) \
 	  --file=$(TERMINAL_SHIM_DIR)/Dockerfile \
 	  --tag=$(TERMINAL_SHIM_TAG) $(TERMINAL_SHIM_DIR)
+endif
 
+# podman's `buildx build` is a compat shim over `podman build` and doesn't
+# support --push for multi-platform output; push via `podman manifest` instead.
+ifeq ($(DOCKER_CMD),podman)
+push-terminal-shim: test-terminal-shim
+	-$(DOCKER_CMD) manifest rm $(TERMINAL_SHIM_TAG) 2>/dev/null || true
+	-$(DOCKER_CMD) rmi -f $(TERMINAL_SHIM_TAG) 2>/dev/null || true
+	$(DOCKER_CMD) build --progress=plain --platform=$(TERMINAL_SHIM_PLATFORMS) \
+	  --file=$(TERMINAL_SHIM_DIR)/Dockerfile \
+	  --manifest=$(TERMINAL_SHIM_TAG) $(TERMINAL_SHIM_DIR)
+	$(DOCKER_CMD) manifest push --all $(TERMINAL_SHIM_TAG) docker://$(TERMINAL_SHIM_TAG)
+else
 push-terminal-shim: test-terminal-shim
 	docker buildx build --progress=plain --platform=$(TERMINAL_SHIM_PLATFORMS) \
 	  --file=$(TERMINAL_SHIM_DIR)/Dockerfile \
 	  --tag=$(TERMINAL_SHIM_TAG) --push $(TERMINAL_SHIM_DIR)
+endif
 
 clean-terminal-shim:
 	rm -rf $(TERMINAL_SHIM_DIR)/bin

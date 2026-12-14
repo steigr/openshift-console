@@ -1,7 +1,7 @@
 # openshift-console-stack
 
-Umbrella chart for the console (`charts/openshift-console`), this repo's console
-plugins and the openshift-synchronizer ("project synchronizer"), as one release.
+Installs the console (`charts/openshift-console`), this repo's console
+plugins and the openshift-synchronizer ("project synchronizer") as one release.
 
 | key                   | chart                             | default |
 |-----------------------|-----------------------------------|---------|
@@ -16,9 +16,10 @@ plugins and the openshift-synchronizer ("project synchronizer"), as one release.
 | `terminal`            | `console-terminal-plugin`         | on      |
 | `filesystem`          | `console-filesystem-plugin`       | off     |
 | `kubevirt`            | `console-kubevirt-plugin`         | off     |
+| `assessment`          | `console-assessment-plugin`       | off     |
 | `projectSynchronizer` | `openshift-synchronizer`          | on      |
 
-Plugins whose backing software may not be on a cluster (cert-manager, Flux, a
+Plugins whose backing software may not be on a cluster (cert-manager, Flux, Trivy, a
 Prometheus/VictoriaMetrics operator, ...) and the privileged filesystem agent
 are off by default. Everything under a key is that chart's own values.
 

@@ -385,12 +385,84 @@ ref, it must be regenerated against the new base, not force-applied.
   chosen format (the compact default in that zone). `plugins/terminal` runs shells in it: Pod
   sessions set `TZ` in the exec command, Node sessions pass it to the shim, which hands `login -p -f`
   an environment of exactly `TERM` and `TZ` — see that plugin's README, "Time zone".
+
+  `0040-details-item-description-before-swagger.patch` stops Deployment and StatefulSet details
+  pages failing intermittently with `undefined is not an object (evaluating 'e.apiGroup')`.
+  `PodDisruptionBudgetField` renders a `DetailsItem` with only a `description`
+  (`getResourceDescription(PodDisruptionBudgetModel)`, no `obj` or `path`). That memoized lookup
+  returned, and cached, `null` while the OpenAPI definitions were still being fetched; on the next
+  render `DetailsItem` fell back to `getPropertyDescription(undefined, undefined)`, whose memoize
+  key `referenceForModel(undefined)` throws. `0026` makes that early render the normal case, since
+  pages now render during API discovery, usually before `fetchSwagger` resolves. `DetailsItem` now
+  describes a property only when it has a model and a path, the swagger memoize keys tolerate a
+  missing model, and `getResourceDescription`/`definitionFor` are not memoized until the
+  definitions are there, so the PDB description appears once they arrive.
+
+  `0041-oidc-token-passthrough.patch` adds `--user-auth-oidc-token-passthrough` (env
+  `BRIDGE_USER_AUTH_OIDC_TOKEN_PASSTHROUGH`, chart `auth.oidcTokenPassthrough`), for a Dex that
+  answers a `token_passthrough` scope with the upstream IdP's access token in
+  `passthrough_access_token`/`passthrough_expires_in` -- e.g. an Entra token for the AKS audience,
+  on a cluster whose apiserver accepts only that. The session's bearer token becomes that token
+  instead of the id_token, which is still verified. A missing field fails the login rather than
+  falling back, and the session expires at the earlier of the two lifetimes. It requires
+  `--user-auth=oidc` and refuses `--user-auth-service-account-token`, the other way of reaching
+  such an apiserver.
+
+  `0042-oidc-subject-base64url.patch` fixes `0004`'s object-ID `Impersonate-User` (a non-default
+  `--user-auth-preferred-user-identifier`), which base64-decodes the OIDC subject. It only took the
+  padded standard alphabet, while Dex encodes subjects as unpadded Base64URL, so the decode failed,
+  no `Impersonate-User` was set, the request was refused, and a successful login ended in a
+  redirect loop. Both encodings, padded or not, are accepted now.
+
+  `0043-internal-client-impersonation.patch` covers the Kubernetes clients bridge builds itself
+  rather than proxying: user settings, OLM and the login metrics. With
+  `--user-auth-service-account-token` they kept sending `User.Token`, which that mode exists to
+  avoid, so they failed on an apiserver that doesn't accept the user's token. They now get the
+  service account token plus the same session-derived `Impersonate-User`/`-Group` (group filters
+  included) through `auth.ConfigureKubernetesClient`, and refuse to build a client when no user can
+  be derived, rather than send the service account's token unimpersonated. `User.Token` itself is
+  left alone, so nothing else starts receiving the service account token. The masthead (`useUser`)
+  also prefers the stored display name over the object-ID username.
+
+  `0044-websocket-group-headers.patch`: `Proxy.ServeHTTP` built the websocket backend handshake
+  with `proxiedHeader.Set(key, r.Header.Get(key))`, which keeps only a header's first value. The
+  plain HTTP path (`httputil.ReverseProxy`) copies them all, so with `0005`'s session-derived
+  groups a list loaded with every `Impersonate-Group` while its watch, an `exec` or a log follow ran
+  with the first group only. Every value is copied now, and `system:authenticated` is appended only
+  when not already present.
+
+  `0045-aks-workload-identity-version-lookup.patch` adds a fourth `--kubernetes-release-url`
+  source, `aks://auto-discover/with-workload-identity`, for AKS clusters whose console should not
+  depend on the public Release Tracker feed: IMDS supplies the node's subscription and location,
+  bridge exchanges its projected service account token at Entra for an ARM token, and asks the
+  regional `kubernetesVersions` API (`?preview=true` admits previews). Azure public cloud only.
+  The console pod needs Azure Workload Identity (the webhook's `AZURE_CLIENT_ID`,
+  `AZURE_TENANT_ID`, `AZURE_FEDERATED_TOKEN_FILE`; audience `api://AzureADTokenExchange`), an
+  identity holding `Microsoft.ContainerService/locations/kubernetesversions/read` at subscription
+  scope, and egress to `169.254.169.254`, `login.microsoftonline.com` and `management.azure.com`.
+  Anything missing or failing logs a warning and answers 404, hiding the row instead of comparing
+  against a stale version. Success is cached an hour, failures five minutes, refusals (401/403/429,
+  a rejected federation, a TLS rejection) 24 hours, per bridge process. Credentials and response
+  bodies are never logged, redirects are refused, and there is no fallback to another identity or
+  to the public feed.
 - `plugins/<name>/patches/frontend/` — patches against the plugin's upstream JS/TS source, applied
   in the Docker builder stage before `npm ci && npm run build`.
 - `plugins/<name>/patches/backend/` — patches applied against **this repo's own**
   `plugins/<name>/api` Go package (not upstream) in the Docker builder stage, via
   `git apply --no-index` (no `.git` needed there).
 
+## Monitoring plugin: Targets and silences
+
+`plugins/monitoring/patches/frontend/0008-truncate-long-target-endpoints.patch` cuts endpoint URLs
+longer than 50 characters in the Targets list with `...`, the full URL in a tooltip.
+`0009-silence-creator-display-name.patch` makes the new-silence form's Creator default to the
+name the masthead shows instead of the object-ID username, which stays the fallback:
+`state.sdkCore.userResource.fullName` when present, else the display name console keeps in
+`localStorage['name']` (trimmed the way console's `useUser` trims it). `userResource` is `null`
+when bridge has no user resource to offer, which is why the stored name matters. It lives in the
+plugin; console core needs no change. `0010-silence-default-critical-regex.patch` makes a fresh
+new silence start with one matcher, `severity` =~ `critical` (regex checked), instead of an empty
+one; silences created from an alert or edited keep their own matchers.
 ## Date and time preferences in plugins
 
 Console's three date/time preferences (`0037`, `0039`: regional format, 12/24-hour clock, time
@@ -423,6 +495,7 @@ back in the zone they were shown in. Where it lives:
 - logging: its time column (explicit format choice only; see its README).
 - terminal: no dates in its UI; shells get `TZ` (see its README, "Time zone").
 - cert-manager, external-dns, external-secrets, flux: SDK `Timestamp` plus durations only.
+- assessment: SDK `Timestamp` only.
 
 ## Plugin backend extension pattern
 
@@ -554,9 +627,30 @@ question the browser was able to ask.
 Generated protobuf/Connect code is committed under `gen/` (Go) and `src/gen/` (TypeScript), so
 neither a build nor the Dockerfile needs `protoc`; see the plugin's README for how to regenerate.
 
+## plugins/assessment
+
+Lists of Trivy Operator reports (`aquasecurity.github.io/v1alpha1`, all twelve kinds) in an
+**Assessments** nav section; console core needs no patch, and the backend only serves the built
+assets -- every report is read by the browser through `/api/kubernetes/` as the logged-in user. The
+`VulnerabilityReport` CRD is the primary control: a `console.flag/model` sets
+`ASSESSMENT_PLUGIN_VULNERABILITY_REPORT`, which the section and every item require, and each item
+also requires its own CRD's flag. Lists are sortable (`sort.ts`), use console's *Manage columns*,
+and add Severity (default Critical+High) / Resource kind row filters plus `rowSearchFilters`
+(SDK 4.22) on resource and image. The scanned object comes from the `trivy-operator.resource.*`
+labels and is linked through the report's controller owner reference. Console's default details
+page is used, except for ClusterComplianceReport (own page: Details = report overview plus all
+controls, Report = failed controls expanded to the resources failing them, matched by check ID
+against the config audit/RBAC/infra reports). Vulnerability, config audit, RBAC assessment and SBOM
+reports get a **Report** tab (`console.tab/horizontalNav`, `src/components/report/`) presenting the
+findings (severity filters default to Critical+High; vulnerabilities: Fixable on; checks: Failed
+only; SBOM: CycloneDX components). trivy-operator has no manual compliance trigger; *Generate
+report now* (a `console.action/resource-provider`, so it also re-supplies console's common actions)
+moves `status.updateTimestamp` back to `creationTimestamp`, which makes the operator's next
+reconcile regenerate the report (see the plugin README). Pure logic is in `src/utils/` and unit
+tested with `node:test` (`npm test`).
 ## openshift-console-stack
 
-`charts/openshift-console-stack` is an umbrella over the console chart, every plugin chart and
+`charts/openshift-console-stack` bundles the console chart, every plugin chart and
 openshift-synchronizer (`projectSynchronizer`), each behind `<key>.enabled`; see its README. Its
 dependencies are `file://` paths vendored by `helm dependency build` (the publish workflow runs it
 before lint/package), so the published stack carries the subcharts of the same commit, and any chart

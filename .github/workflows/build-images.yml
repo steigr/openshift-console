@@ -29,6 +29,7 @@ jobs:
       terminal: ${{ steps.filter.outputs.terminal }}
       terminal-shim: ${{ steps.filter.outputs['terminal-shim'] }}
       filesystem: ${{ steps.filter.outputs['filesystem'] }}
+      assessment: ${{ steps.filter.outputs['assessment'] }}
       openshift-synchronizer: ${{ steps.filter.outputs['openshift-synchronizer'] }}
     steps:
       - name: Checkout
@@ -118,6 +119,12 @@ jobs:
               - '.github/workflows/build-images.yml'
               - 'plugins/filesystem/**'
               - '!plugins/filesystem/charts/**'
+            assessment:
+              - 'Makefile'
+              - 'config.mk'
+              - '.github/workflows/build-images.yml'
+              - 'plugins/assessment/**'
+              - '!plugins/assessment/charts/**'
             openshift-synchronizer:
               - 'Makefile'
               - 'config.mk'
@@ -194,6 +201,11 @@ jobs:
             target: push-filesystem
             image_var: FILESYSTEM_PLUGIN_IMAGE
             image_name: console-filesystem-plugin
+            mise: false
+          - name: assessment
+            target: push-assessment
+            image_var: ASSESSMENT_PLUGIN_IMAGE
+            image_name: console-assessment-plugin
             mise: false
           - name: openshift-synchronizer
             target: push-openshift-synchronizer

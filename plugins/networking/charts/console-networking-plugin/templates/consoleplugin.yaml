@@ -17,7 +17,7 @@ spec:
       name: {{ include "console-networking-plugin.fullname" . }}
       namespace: {{ .Release.Namespace }}
       port: {{ .Values.service.port }}
-      basePath: /
+      basePath: {{ .Values.consolePlugin.basePath | quote }}
   i18n:
     loadType: Preload
 {{- end }}

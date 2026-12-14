@@ -1,0 +1,760 @@
+diff --git a/cmd/bridge/main.go b/cmd/bridge/main.go
+--- a/cmd/bridge/main.go
++++ b/cmd/bridge/main.go
+@@ -184,7 +184,7 @@
+ 	fReleaseVersion := fs.String("release-version", "", "Defines the release version of the cluster")
+ 	fNodeArchitectures := fs.String("node-architectures", "", "List of node architectures. Example --node-architecture=amd64,arm64")
+ 	fEcosystemNav := fs.Bool("ecosystem-nav", true, "Show the Ecosystem section (Software Catalog, Installed Operators, Helm) in the administrator navigation. Its pages stay reachable by URL either way.")
+-	fKubernetesReleaseURL := fs.String("kubernetes-release-url", "https://dl.k8s.io/release/stable.txt", "Where the cluster dashboard looks up the latest Kubernetes release to compare the cluster's version against when not running on OpenShift: an http(s) URL of a document holding one version (e.g. v1.34.1), or oci://<registry>/<repository> to take the highest semantic version among that repository's tags (pre-releases only if their pre-release part matches the regular expression in an optional ?prerelease= parameter), or aks://<region> for the newest version Azure Kubernetes Service offers in that region (previews only with ?preview=true). Fetched by bridge, so a mirror works on a disconnected cluster. Empty disables the check.")
++	fKubernetesReleaseURL := fs.String("kubernetes-release-url", "https://dl.k8s.io/release/stable.txt", "Where the cluster dashboard looks up the latest Kubernetes release to compare the cluster's version against when not running on OpenShift: an http(s) URL of a document holding one version (e.g. v1.34.1), or oci://<registry>/<repository> to take the highest semantic version among that repository's tags (pre-releases only if their pre-release part matches the regular expression in an optional ?prerelease= parameter), or aks://<region> for the newest version Azure Kubernetes Service offers in that region (previews only with ?preview=true). Alternatively, aks://auto-discover/with-workload-identity discovers subscription and location through IMDS and queries ARM with explicit projected workload identity credentials; missing inputs skip the check and denied requests back off for 24 hours. Fetched by bridge, so a mirror works on a disconnected cluster. Empty disables the check.")
+ 	fNodeGroupingLabel := fs.String("node-grouping-label", "", "Node label to group the nodes list view by (e.g. topology.kubernetes.io/zone). Empty disables grouping.")
+ 	fThemeLightBackground := fs.String("theme-light-background", "", "Background color of the masthead, navigation sidebar and page frame in the light theme, as a CSS hex color (e.g. #fdf6e3). Empty keeps the PatternFly default.")
+ 	fThemeLightContent := fs.String("theme-light-content", "", "Background color of the main content area in the light theme, as a CSS hex color. Empty keeps the PatternFly default.")
+diff --git a/pkg/server/kubernetes_release.go b/pkg/server/kubernetes_release.go
+--- a/pkg/server/kubernetes_release.go
++++ b/pkg/server/kubernetes_release.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
+@@ -51,6 +52,9 @@
+ //   - aks://<region>, the newest version Azure Kubernetes Service offers in that region (e.g.
+ //     aks://westeurope), read from the AKS Release Tracker's public feed. Preview versions are
+ //     skipped unless the URL carries ?preview=true.
++//   - aks://auto-discover/with-workload-identity discovers the subscription and location through
++//     IMDS and reads ARM's regional version catalog using direct workload identity federation.
++//     Missing inputs skip the check; denied requests back off for 24 hours.
+ //
+ // It is fetched by bridge rather than the browser so the request goes through the cluster's
+ // egress (HTTPS_PROXY), does not depend on the page's Content-Security-Policy, and can point at
+@@ -60,7 +64,8 @@
+ 	source string
+ 	client *http.Client
+ 	// aksFeedURL is the AKS Release Tracker's feed; a field so tests can point it elsewhere.
+-	aksFeedURL string
++	aksFeedURL          string
++	aksWorkloadIdentity *aksWorkloadIdentityLookup
+ 
+ 	mu      sync.Mutex
+ 	version string
+@@ -95,6 +100,10 @@
+ 	}
+ 	version, err := h.latest(r.Context())
+ 	if err != nil {
++		if errors.Is(err, errAKSVersionCheckSkipped) {
++			serverutils.SendResponse(w, http.StatusNotFound, serverutils.ApiError{Err: "AKS workload identity version check is unavailable"})
++			return
++		}
+ 		serverutils.SendResponse(w, http.StatusBadGateway, serverutils.ApiError{Err: err.Error()})
+ 		return
+ 	}
+@@ -117,6 +126,15 @@
+ 	// fail it for everyone waiting on the lock.
+ 	version, err := h.fetch(context.WithoutCancel(ctx))
+ 	if err != nil {
++		if errors.Is(err, errAKSVersionCheckSkipped) {
++			delay := kubernetesReleaseErrorTTL
++			if errors.Is(err, errAKSVersionCheckDenied) {
++				delay = 24 * time.Hour
++			}
++			h.version, h.err, h.expires = "", err, time.Now().Add(delay)
++			klog.Warningf("AKS workload identity version check skipped; retry after %s: %v", delay, err)
++			return "", err
++		}
+ 		klog.Warningf("failed to fetch the latest Kubernetes release from %s: %v", h.source, err)
+ 		h.err = err
+ 		h.expires = time.Now().Add(kubernetesReleaseErrorTTL)
+@@ -140,6 +158,12 @@
+ 	case "oci":
+ 		return h.fetchOCI(ctx, source)
+ 	case "aks":
++		if strings.EqualFold(source.Hostname(), "auto-discover") {
++			if h.aksWorkloadIdentity == nil {
++				h.aksWorkloadIdentity = newAKSWorkloadIdentityLookup()
++			}
++			return h.aksWorkloadIdentity.fetch(ctx, source)
++		}
+ 		return h.fetchAKS(ctx, source)
+ 	case "http", "https":
+ 		return h.fetchDocument(ctx, source)
+diff --git a/pkg/server/kubernetes_release_aks_identity.go b/pkg/server/kubernetes_release_aks_identity.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/server/kubernetes_release_aks_identity.go
+@@ -0,0 +1,283 @@
++package server
++
++import (
++	"context"
++	"crypto/tls"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/url"
++	"os"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"time"
++
++	"k8s.io/apimachinery/pkg/util/version"
++)
++
++var (
++	errAKSVersionCheckSkipped = errors.New("AKS workload identity lookup unavailable")
++	errAKSVersionCheckDenied  = fmt.Errorf("%w: request denied", errAKSVersionCheckSkipped)
++	aksIdentityGUIDRE         = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
++	aksIdentityLocationRE     = regexp.MustCompile(`^[a-z][a-z0-9]+$`)
++	aksIdentityMinorRE        = regexp.MustCompile(`^\d+\.\d+$`)
++)
++
++const aksIdentityMaxTokenSize = 64 << 10
++
++type aksWorkloadIdentityLookup struct {
++	metadataClient *http.Client
++	client         *http.Client
++	metadataURL    string
++	authorityURL   string
++	armURL         string
++}
++
++func newAKSWorkloadIdentityLookup() *aksWorkloadIdentityLookup {
++	imds := http.DefaultTransport.(*http.Transport).Clone()
++	imds.Proxy = nil // IMDS is link-local and must never use an egress proxy.
++	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
++	return &aksWorkloadIdentityLookup{
++		metadataClient: &http.Client{Transport: imds, Timeout: 3 * time.Second, CheckRedirect: noRedirect},
++		client:         &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone(), Timeout: 10 * time.Second, CheckRedirect: noRedirect},
++		metadataURL:    "http://169.254.169.254/metadata/instance/compute?api-version=2025-04-07",
++		authorityURL:   "https://login.microsoftonline.com",
++		armURL:         "https://management.azure.com",
++	}
++}
++
++func aksIdentitySkip(reason string) error {
++	return fmt.Errorf("%w: %s", errAKSVersionCheckSkipped, reason)
++}
++
++func aksIdentityDenied(reason string) error {
++	return fmt.Errorf("%w: %s", errAKSVersionCheckDenied, reason)
++}
++
++func (a *aksWorkloadIdentityLookup) fetch(ctx context.Context, source *url.URL) (string, error) {
++	if source.Host != "auto-discover" || source.Path != "/with-workload-identity" || source.User != nil || source.Fragment != "" || source.RawPath != "" {
++		return "", aksIdentitySkip("invalid auto-discovery URI")
++	}
++	query, err := url.ParseQuery(source.RawQuery)
++	if err != nil {
++		return "", aksIdentitySkip("invalid auto-discovery query")
++	}
++	for key, values := range query {
++		if key != "preview" || len(values) != 1 || (values[0] != "true" && values[0] != "false") {
++			return "", aksIdentitySkip("only preview=true or preview=false is supported")
++		}
++	}
++	clientID := strings.TrimSpace(os.Getenv("AZURE_CLIENT_ID"))
++	tenantID := strings.TrimSpace(os.Getenv("AZURE_TENANT_ID"))
++	if !aksIdentityGUIDRE.MatchString(clientID) {
++		return "", aksIdentitySkip("AZURE_CLIENT_ID is missing or invalid")
++	}
++	if !aksIdentityGUIDRE.MatchString(tenantID) {
++		return "", aksIdentitySkip("AZURE_TENANT_ID is missing or invalid")
++	}
++	if authority, set := os.LookupEnv("AZURE_AUTHORITY_HOST"); set {
++		u, err := url.Parse(strings.TrimSpace(authority))
++		if err != nil || u.Scheme != "https" || u.Host != "login.microsoftonline.com" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
++			return "", aksIdentitySkip("AZURE_AUTHORITY_HOST must select Azure public cloud")
++		}
++	}
++	assertion, err := readAKSWorkloadAssertion(os.Getenv("AZURE_FEDERATED_TOKEN_FILE"), time.Now())
++	if err != nil {
++		return "", err
++	}
++	ctx, cancel := context.WithTimeout(ctx, kubernetesReleaseTimeout)
++	defer cancel()
++	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.metadataURL, nil)
++	if err != nil {
++		return "", aksIdentitySkip("cannot construct IMDS request")
++	}
++	req.Header.Set("Metadata", "true")
++	var metadata struct {
++		SubscriptionID string `json:"subscriptionId"`
++		Location       string `json:"location"`
++		Environment    string `json:"azEnvironment"`
++	}
++	if err := a.readJSON(a.metadataClient, req, "IMDS compute", 1<<20, &metadata); err != nil {
++		return "", err
++	}
++	metadata.Location = strings.ToLower(strings.TrimSpace(metadata.Location))
++	if !aksIdentityGUIDRE.MatchString(metadata.SubscriptionID) || !aksIdentityLocationRE.MatchString(metadata.Location) {
++		return "", aksIdentitySkip("IMDS subscriptionId or location is missing or invalid")
++	}
++	if metadata.Environment != "AzurePublicCloud" {
++		return "", aksIdentitySkip("IMDS azEnvironment is missing or not AzurePublicCloud")
++	}
++	form := url.Values{
++		"client_id":             {clientID},
++		"grant_type":            {"client_credentials"},
++		"scope":                 {"https://management.azure.com/.default"},
++		"client_assertion_type": {"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"},
++		"client_assertion":      {assertion},
++	}
++	req, err = http.NewRequestWithContext(ctx, http.MethodPost, a.authorityURL+"/"+tenantID+"/oauth2/v2.0/token", strings.NewReader(form.Encode()))
++	if err != nil {
++		return "", aksIdentitySkip("cannot construct workload identity exchange")
++	}
++	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
++	var token struct {
++		AccessToken string      `json:"access_token"`
++		TokenType   string      `json:"token_type"`
++		ExpiresIn   json.Number `json:"expires_in"`
++	}
++	if err := a.readJSON(a.client, req, "Entra token exchange", aksIdentityMaxTokenSize, &token); err != nil {
++		return "", err
++	}
++	lifetime, err := token.ExpiresIn.Int64()
++	if err != nil || lifetime <= 0 || !strings.EqualFold(token.TokenType, "Bearer") || token.AccessToken == "" || strings.ContainsAny(token.AccessToken, " \t\r\n") {
++		return "", aksIdentitySkip("Entra exchange did not return a usable ARM bearer token")
++	}
++	endpoint := a.armURL + "/subscriptions/" + metadata.SubscriptionID + "/providers/Microsoft.ContainerService/locations/" + metadata.Location + "/kubernetesVersions?api-version=2026-07-01"
++	req, err = http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
++	if err != nil {
++		return "", aksIdentitySkip("cannot construct ARM version request")
++	}
++	req.Header.Set("Authorization", "Bearer "+token.AccessToken)
++	var response aksIdentityVersions
++	if err := a.readJSON(a.client, req, "ARM kubernetesVersions", 4<<20, &response); err != nil {
++		return "", err
++	}
++	return response.latest(query.Get("preview") == "true")
++}
++
++func (a *aksWorkloadIdentityLookup) readJSON(client *http.Client, req *http.Request, stage string, limit int64, target interface{}) error {
++	resp, err := client.Do(req)
++	if err != nil {
++		var certificateError *tls.CertificateVerificationError
++		if errors.As(err, &certificateError) {
++			return aksIdentityDenied(stage + ": TLS certificate verification failed")
++		}
++		return aksIdentitySkip(stage + ": network request failed or timed out")
++	}
++	defer resp.Body.Close()
++	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
++	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
++		return aksIdentityDenied(fmt.Sprintf("%s returned HTTP %d", stage, resp.StatusCode))
++	}
++	if stage == "Entra token exchange" && resp.StatusCode == http.StatusBadRequest {
++		var failure struct {
++			Code string `json:"error"`
++		}
++		if err == nil && int64(len(body)) <= limit && json.Unmarshal(body, &failure) == nil {
++			switch failure.Code {
++			case "access_denied", "invalid_client", "invalid_grant", "unauthorized_client", "invalid_scope", "invalid_tenant", "invalid_request":
++				return aksIdentityDenied("Entra exchange rejected the configured workload identity")
++			}
++		}
++	}
++	if resp.StatusCode != http.StatusOK {
++		return aksIdentitySkip(fmt.Sprintf("%s returned HTTP %d", stage, resp.StatusCode))
++	}
++	if err != nil || int64(len(body)) > limit {
++		return aksIdentitySkip(stage + ": response is unreadable or exceeds its size limit")
++	}
++	if json.Unmarshal(body, target) != nil {
++		return aksIdentitySkip(stage + ": response is not valid expected JSON")
++	}
++	return nil
++}
++
++func readAKSWorkloadAssertion(path string, now time.Time) (string, error) {
++	if !filepath.IsAbs(path) {
++		return "", aksIdentitySkip("AZURE_FEDERATED_TOKEN_FILE is missing or is not an absolute path")
++	}
++	info, err := os.Stat(path)
++	if err != nil || !info.Mode().IsRegular() {
++		return "", aksIdentitySkip("AZURE_FEDERATED_TOKEN_FILE is not a readable regular file")
++	}
++	file, err := os.Open(path)
++	if err != nil {
++		return "", aksIdentitySkip("cannot open AZURE_FEDERATED_TOKEN_FILE")
++	}
++	defer file.Close()
++	body, err := io.ReadAll(io.LimitReader(file, aksIdentityMaxTokenSize+1))
++	if err != nil || len(body) > aksIdentityMaxTokenSize {
++		return "", aksIdentitySkip("projected workload token is unreadable or exceeds its size limit")
++	}
++	assertion := strings.TrimSpace(string(body))
++	parts := strings.Split(assertion, ".")
++	if len(parts) != 3 || parts[0] == "" || parts[2] == "" {
++		return "", aksIdentitySkip("projected workload token is not a JWT")
++	}
++	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
++	if err != nil {
++		return "", aksIdentitySkip("projected workload token claims cannot be decoded")
++	}
++	// Entra verifies the signature and federation. Only reject unusable assertions locally.
++	var claims struct {
++		Issuer    string          `json:"iss"`
++		Subject   string          `json:"sub"`
++		Audience  json.RawMessage `json:"aud"`
++		Expires   int64           `json:"exp"`
++		NotBefore int64           `json:"nbf"`
++	}
++	if json.Unmarshal(payload, &claims) != nil || claims.Expires <= now.Unix() || claims.NotBefore > now.Unix() {
++		return "", aksIdentitySkip("projected workload token is expired or has invalid claims")
++	}
++	issuer, err := url.Parse(claims.Issuer)
++	subject := strings.Split(claims.Subject, ":")
++	if err != nil || issuer.Scheme != "https" || issuer.Host == "" || len(subject) != 4 || subject[0] != "system" || subject[1] != "serviceaccount" || subject[2] == "" || subject[3] == "" {
++		return "", aksIdentitySkip("projected workload token issuer or service account subject is missing or invalid")
++	}
++	var audience string
++	var audiences []string
++	if json.Unmarshal(claims.Audience, &audience) == nil {
++		audiences = []string{audience}
++	} else if json.Unmarshal(claims.Audience, &audiences) != nil {
++		return "", aksIdentitySkip("projected workload token audience is missing or invalid")
++	}
++	for _, audience := range audiences {
++		if audience == "api://AzureADTokenExchange" {
++			return assertion, nil
++		}
++	}
++	return "", aksIdentitySkip("projected workload token audience is not api://AzureADTokenExchange")
++}
++
++type aksIdentityVersions struct {
++	Values []struct {
++		Version string               `json:"version"`
++		Preview bool                 `json:"isPreview"`
++		Patches map[string]*struct{} `json:"patchVersions"`
++	} `json:"values"`
++	NextLink string `json:"nextLink"`
++}
++
++func (response aksIdentityVersions) latest(preview bool) (string, error) {
++	if len(response.Values) == 0 || response.NextLink != "" {
++		return "", aksIdentitySkip("ARM version catalog is empty or incomplete")
++	}
++	var latest *version.Version
++	for _, group := range response.Values {
++		if group.Preview && !preview {
++			continue
++		}
++		if !aksIdentityMinorRE.MatchString(group.Version) || len(group.Patches) == 0 {
++			return "", aksIdentitySkip("ARM version group is missing required details")
++		}
++		for name, details := range group.Patches {
++			parsed, err := version.ParseSemantic(name)
++			if err != nil || details == nil || !strings.HasPrefix(name, group.Version+".") {
++				return "", aksIdentitySkip("ARM patch version entry is malformed")
++			}
++			if parsed.PreRelease() != "" && !preview {
++				continue
++			}
++			if latest == nil || parsed.GreaterThan(latest) {
++				latest = parsed
++			}
++		}
++	}
++	if latest == nil {
++		return "", aksIdentitySkip("ARM returned no eligible AKS versions")
++	}
++	return "v" + latest.String(), nil
++}
+diff --git a/pkg/server/kubernetes_release_aks_identity_test.go b/pkg/server/kubernetes_release_aks_identity_test.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/server/kubernetes_release_aks_identity_test.go
+@@ -0,0 +1,384 @@
++package server
++
++import (
++	"context"
++	"crypto/tls"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++const aksIdentityTestGUID = "12345678-1234-5678-9abc-123456789abc"
++const aksIdentityTestMetadata = `{"subscriptionId":"12345678-1234-5678-9abc-123456789abc","location":"eastus","azEnvironment":"AzurePublicCloud"}`
++const aksIdentityTestToken = `{"access_token":"arm-test-token","token_type":"Bearer","expires_in":3600}`
++const aksIdentityTestVersions = `{"values":[
++ {"version":"1.35","patchVersions":{"1.35.9":{}}},
++ {"version":"1.36","patchVersions":{"1.36.4":{},"1.36.10":{}}},
++ {"version":"1.37","isPreview":true,"patchVersions":{"1.37.0":{}}}
++]}`
++
++func aksIdentityTestAssertion(t *testing.T, changes map[string]interface{}, signature string) string {
++	t.Helper()
++	claims := map[string]interface{}{
++		"iss": "https://issuer.example.com/",
++		"sub": "system:serviceaccount:console:console",
++		"aud": []string{"api://AzureADTokenExchange"},
++		"exp": time.Now().Add(time.Hour).Unix(),
++	}
++	for key, value := range changes {
++		claims[key] = value
++	}
++	body, err := json.Marshal(claims)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return "eyJhbGciOiJSUzI1NiJ9." + base64.RawURLEncoding.EncodeToString(body) + "." + base64.RawURLEncoding.EncodeToString([]byte(signature))
++}
++
++type aksIdentityFixture struct {
++	handler                                *kubernetesReleaseHandler
++	tokenFile                              string
++	metadataStatus, tokenStatus, armStatus int
++	metadata, token, versions              string
++	redirect                               string
++	metadataHits, tokenHits, armHits       atomic.Int32
++	lastAssertion                          atomic.Value
++}
++
++func newAKSIdentityFixture(t *testing.T) *aksIdentityFixture {
++	t.Helper()
++	t.Setenv("AZURE_CLIENT_ID", aksIdentityTestGUID)
++	t.Setenv("AZURE_TENANT_ID", aksIdentityTestGUID)
++	t.Setenv("AZURE_AUTHORITY_HOST", "https://login.microsoftonline.com/")
++	tokenFile := filepath.Join(t.TempDir(), "projected-token")
++	if err := os.WriteFile(tokenFile, []byte(aksIdentityTestAssertion(t, nil, "first")), 0600); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("AZURE_FEDERATED_TOKEN_FILE", tokenFile)
++	f := &aksIdentityFixture{
++		tokenFile:      tokenFile,
++		metadataStatus: 200, tokenStatus: 200, armStatus: 200,
++		metadata: aksIdentityTestMetadata, token: aksIdentityTestToken, versions: aksIdentityTestVersions,
++	}
++	f.lastAssertion.Store("")
++	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/metadata":
++			f.metadataHits.Add(1)
++			if r.Header.Get("Metadata") != "true" || r.Header.Get("Authorization") != "" {
++				t.Error("IMDS must receive Metadata:true and no authorization credentials")
++			}
++			if f.redirect == "metadata" {
++				http.Redirect(w, r, "/must-not-follow", http.StatusFound)
++				return
++			}
++			w.WriteHeader(f.metadataStatus)
++			fmt.Fprint(w, f.metadata)
++		case "/" + aksIdentityTestGUID + "/oauth2/v2.0/token":
++			f.tokenHits.Add(1)
++			if r.Method != http.MethodPost || r.Header.Get("Authorization") != "" {
++				t.Error("exchange must POST a client assertion, not an Authorization header")
++			}
++			if err := r.ParseForm(); err != nil {
++				t.Error(err)
++			}
++			if r.PostForm.Get("client_id") != aksIdentityTestGUID ||
++				r.PostForm.Get("scope") != "https://management.azure.com/.default" ||
++				r.PostForm.Get("grant_type") != "client_credentials" ||
++				r.PostForm.Get("client_assertion_type") != "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" {
++				t.Error("incorrect workload identity exchange form")
++			}
++			f.lastAssertion.Store(r.PostForm.Get("client_assertion"))
++			if f.redirect == "token" {
++				http.Redirect(w, r, "/must-not-follow", http.StatusFound)
++				return
++			}
++			w.WriteHeader(f.tokenStatus)
++			fmt.Fprint(w, f.token)
++		case "/subscriptions/" + aksIdentityTestGUID + "/providers/Microsoft.ContainerService/locations/eastus/kubernetesVersions":
++			f.armHits.Add(1)
++			if r.Header.Get("Authorization") != "Bearer arm-test-token" || r.URL.Query().Get("api-version") != "2026-07-01" {
++				t.Error("ARM must receive the exchanged ARM token and documented API version")
++			}
++			if f.redirect == "arm" {
++				http.Redirect(w, r, "/must-not-follow", http.StatusFound)
++				return
++			}
++			w.WriteHeader(f.armStatus)
++			fmt.Fprint(w, f.versions)
++		default:
++			t.Errorf("unexpected request (fallback or redirect): %s", r.URL.Path)
++			http.NotFound(w, r)
++		}
++	}))
++	t.Cleanup(upstream.Close)
++	h := newKubernetesReleaseHandler("aks://auto-discover/with-workload-identity")
++	lookup := newAKSWorkloadIdentityLookup()
++	lookup.metadataURL, lookup.authorityURL, lookup.armURL = upstream.URL+"/metadata", upstream.URL, upstream.URL
++	h.aksWorkloadIdentity = lookup
++	h.aksFeedURL = upstream.URL + "/must-not-fallback"
++	f.handler = h
++	return f
++}
++
++func TestAKSIdentityLookupAndCache(t *testing.T) {
++	f := newAKSIdentityFixture(t)
++	t.Setenv("AZURE_CLIENT_SECRET", "MUST_NOT_BE_USED_AS_FALLBACK")
++	for i := 0; i < 3; i++ {
++		if code, value := serveKubernetesRelease(t, f.handler); code != 200 || value != "v1.36.10" {
++			t.Fatalf("got %d %q", code, value)
++		}
++	}
++	if f.metadataHits.Load() != 1 || f.tokenHits.Load() != 1 || f.armHits.Load() != 1 {
++		t.Fatal("successful result was not cached")
++	}
++	if f.handler.aksWorkloadIdentity.metadataClient.Transport.(*http.Transport).Proxy != nil {
++		t.Fatal("IMDS must not use an HTTP proxy")
++	}
++	f.handler.source += "?preview=true"
++	f.handler.expires = time.Time{}
++	if code, value := serveKubernetesRelease(t, f.handler); code != 200 || value != "v1.37.0" {
++		t.Fatalf("preview: got %d %q", code, value)
++	}
++}
++
++func TestAKSIdentityRotatesProjectedAssertion(t *testing.T) {
++	f := newAKSIdentityFixture(t)
++	serveKubernetesRelease(t, f.handler)
++	first := f.lastAssertion.Load().(string)
++	second := aksIdentityTestAssertion(t, map[string]interface{}{"aud": "api://AzureADTokenExchange"}, "rotated")
++	if err := os.WriteFile(f.tokenFile, []byte(second), 0600); err != nil {
++		t.Fatal(err)
++	}
++	f.handler.expires = time.Time{}
++	if code, _ := serveKubernetesRelease(t, f.handler); code != 200 || first == second || f.lastAssertion.Load() != second {
++		t.Fatal("refresh did not reread the projected token")
++	}
++}
++
++func TestAKSIdentityMissingInputsSkipWithoutNetwork(t *testing.T) {
++	for _, variable := range []string{"AZURE_CLIENT_ID", "AZURE_TENANT_ID", "AZURE_FEDERATED_TOKEN_FILE"} {
++		t.Run(variable, func(t *testing.T) {
++			f := newAKSIdentityFixture(t)
++			t.Setenv(variable, "")
++			f.handler.version = "v9.9.9"
++			if code, value := serveKubernetesRelease(t, f.handler); code != 404 || value != "" || f.handler.version != "" {
++				t.Fatalf("must skip instead of serving a stale/success-shaped version: %d %q", code, value)
++			}
++			if f.metadataHits.Load()+f.tokenHits.Load()+f.armHits.Load() != 0 {
++				t.Fatal("network contacted with missing credentials")
++			}
++		})
++	}
++}
++
++func TestAKSIdentityBadAssertions(t *testing.T) {
++	for name, claims := range map[string]map[string]interface{}{
++		"expired":                   {"exp": time.Now().Add(-time.Minute).Unix()},
++		"not yet valid":             {"nbf": time.Now().Add(time.Hour).Unix()},
++		"wrong audience":            {"aud": "https://management.azure.com"},
++		"identity binding audience": {"aud": "api://AKSIdentityBinding"},
++		"no issuer":                 {"iss": ""},
++		"no subject":                {"sub": ""},
++	} {
++		t.Run(name, func(t *testing.T) {
++			f := newAKSIdentityFixture(t)
++			if err := os.WriteFile(f.tokenFile, []byte(aksIdentityTestAssertion(t, claims, "invalid")), 0600); err != nil {
++				t.Fatal(err)
++			}
++			if code, _ := serveKubernetesRelease(t, f.handler); code != 404 || f.metadataHits.Load() != 0 {
++				t.Fatal("unusable assertion was not rejected before network access")
++			}
++		})
++	}
++	for _, contents := range []string{"", "not a JWT", "a.invalid!.s", strings.Repeat("x", aksIdentityMaxTokenSize+1)} {
++		f := newAKSIdentityFixture(t)
++		if err := os.WriteFile(f.tokenFile, []byte(contents), 0600); err != nil {
++			t.Fatal(err)
++		}
++		if code, _ := serveKubernetesRelease(t, f.handler); code != 404 || f.metadataHits.Load() != 0 {
++			t.Fatal("bad token file was not skipped")
++		}
++	}
++	f := newAKSIdentityFixture(t)
++	t.Setenv("AZURE_FEDERATED_TOKEN_FILE", t.TempDir())
++	if code, _ := serveKubernetesRelease(t, f.handler); code != 404 {
++		t.Fatal("directory accepted as token file")
++	}
++	t.Setenv("AZURE_FEDERATED_TOKEN_FILE", filepath.Join(t.TempDir(), "missing"))
++	f.handler.expires = time.Time{}
++	if code, _ := serveKubernetesRelease(t, f.handler); code != 404 {
++		t.Fatal("missing token file accepted")
++	}
++}
++
++func TestAKSIdentityMetadataAndResponses(t *testing.T) {
++	for name, setup := range map[string]func(*aksIdentityFixture){
++		"metadata missing subscription": func(f *aksIdentityFixture) {
++			f.metadata = `{"location":"eastus","azEnvironment":"AzurePublicCloud"}`
++		},
++		"metadata invalid subscription": func(f *aksIdentityFixture) {
++			f.metadata = `{"subscriptionId":"../other","location":"eastus","azEnvironment":"AzurePublicCloud"}`
++		},
++		"metadata missing location": func(f *aksIdentityFixture) {
++			f.metadata = `{"subscriptionId":"` + aksIdentityTestGUID + `","azEnvironment":"AzurePublicCloud"}`
++		},
++		"metadata missing environment": func(f *aksIdentityFixture) {
++			f.metadata = `{"subscriptionId":"` + aksIdentityTestGUID + `","location":"eastus"}`
++		},
++		"metadata non-json":         func(f *aksIdentityFixture) { f.metadata = "<html>firewall</html>" },
++		"metadata transient status": func(f *aksIdentityFixture) { f.metadataStatus = http.StatusServiceUnavailable },
++		"metadata oversized":        func(f *aksIdentityFixture) { f.metadata = strings.Repeat(" ", (1<<20)+1) },
++		"exchange missing token":    func(f *aksIdentityFixture) { f.token = `{"token_type":"Bearer","expires_in":3600}` },
++		"exchange invalid type": func(f *aksIdentityFixture) {
++			f.token = `{"access_token":"secret","token_type":"Basic","expires_in":3600}`
++		},
++		"exchange missing expiry":   func(f *aksIdentityFixture) { f.token = `{"access_token":"secret","token_type":"Bearer"}` },
++		"exchange oversized":        func(f *aksIdentityFixture) { f.token = strings.Repeat(" ", aksIdentityMaxTokenSize+1) },
++		"ARM missing versions":      func(f *aksIdentityFixture) { f.versions = `{}` },
++		"ARM missing group details": func(f *aksIdentityFixture) { f.versions = `{"values":[{"version":"1.36"}]}` },
++		"ARM only previews": func(f *aksIdentityFixture) {
++			f.versions = `{"values":[{"version":"1.37","isPreview":true,"patchVersions":{"1.37.0":{}}}]}`
++		},
++		"ARM only prerelease": func(f *aksIdentityFixture) {
++			f.versions = `{"values":[{"version":"1.37","patchVersions":{"1.37.0-rc.1":{}}}]}`
++		},
++		"ARM oversized":  func(f *aksIdentityFixture) { f.versions = strings.Repeat(" ", (4<<20)+1) },
++		"ARM pagination": func(f *aksIdentityFixture) { f.versions = `{"values":[],"nextLink":"https://other.invalid/"}` },
++		"ARM malformed patch": func(f *aksIdentityFixture) {
++			f.versions = `{"values":[{"version":"1.36","patchVersions":{"not-version":{}}}]}`
++		},
++		"ARM wrong minor": func(f *aksIdentityFixture) {
++			f.versions = `{"values":[{"version":"1.36","patchVersions":{"9.99.0":{}}}]}`
++		},
++		"ARM null patch": func(f *aksIdentityFixture) {
++			f.versions = `{"values":[{"version":"1.36","patchVersions":{"1.36.4":null}}]}`
++		},
++	} {
++		t.Run(name, func(t *testing.T) {
++			f := newAKSIdentityFixture(t)
++			setup(f)
++			if code, value := serveKubernetesRelease(t, f.handler); code != 404 || value != "" {
++				t.Fatalf("expected skipped check, got %d %q", code, value)
++			}
++			delay := f.handler.expires.Sub(time.Now())
++			if delay > kubernetesReleaseErrorTTL || delay < kubernetesReleaseErrorTTL-time.Minute {
++				t.Fatal("ordinary discovery failure should use normal retry interval")
++			}
++		})
++	}
++}
++
++func TestAKSIdentityDailyDenialBackoff(t *testing.T) {
++	for _, stage := range []string{"metadata401", "token403", "arm403", "arm429", "federation400"} {
++		t.Run(stage, func(t *testing.T) {
++			f := newAKSIdentityFixture(t)
++			switch stage {
++			case "metadata401":
++				f.metadataStatus = 401
++			case "token403":
++				f.tokenStatus = 403
++			case "arm403":
++				f.armStatus = 403
++			case "arm429":
++				f.armStatus = 429
++			case "federation400":
++				f.tokenStatus = 400
++				f.token = `{"error":"invalid_client","error_description":"SENSITIVE_ASSERTION_AND_ACCESS_TOKEN"}`
++			}
++			if code, value := serveKubernetesRelease(t, f.handler); code != 404 || value != "" {
++				t.Fatal("denied lookup did not skip")
++			}
++			delay := f.handler.expires.Sub(time.Now())
++			if !errors.Is(f.handler.err, errAKSVersionCheckDenied) || delay < 24*time.Hour-time.Minute || delay > 24*time.Hour {
++				t.Fatal("denial must back off for one day")
++			}
++			hits := f.metadataHits.Load() + f.tokenHits.Load() + f.armHits.Load()
++			var wg sync.WaitGroup
++			for i := 0; i < 8; i++ {
++				wg.Add(1)
++				go func() { defer wg.Done(); f.handler.latest(context.Background()) }()
++			}
++			wg.Wait()
++			if hits != f.metadataHits.Load()+f.tokenHits.Load()+f.armHits.Load() {
++				t.Fatal("denied lookup retried before daily backoff expired")
++			}
++			if strings.Contains(f.handler.err.Error(), "SENSITIVE") {
++				t.Fatal("credentials appeared in the logged error")
++			}
++			f.metadataStatus, f.tokenStatus, f.armStatus = 200, 200, 200
++			f.token = aksIdentityTestToken
++			f.handler.expires = time.Time{}
++			if code, value := serveKubernetesRelease(t, f.handler); code != 200 || value != "v1.36.10" {
++				t.Fatal("lookup did not recover after backoff")
++			}
++		})
++	}
++}
++
++type aksIdentityRoundTripper func(*http.Request) (*http.Response, error)
++
++func (r aksIdentityRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return r(req) }
++
++func TestAKSIdentityTimeoutAndTLS(t *testing.T) {
++	t.Run("timeout", func(t *testing.T) {
++		f := newAKSIdentityFixture(t)
++		f.handler.aksWorkloadIdentity.metadataClient.Timeout = 10 * time.Millisecond
++		f.handler.aksWorkloadIdentity.metadataClient.Transport = aksIdentityRoundTripper(func(r *http.Request) (*http.Response, error) {
++			<-r.Context().Done()
++			return nil, r.Context().Err()
++		})
++		start := time.Now()
++		if code, _ := serveKubernetesRelease(t, f.handler); code != 404 || time.Since(start) > time.Second {
++			t.Fatal("metadata timeout did not bound and skip the lookup")
++		}
++	})
++	t.Run("certificate rejection", func(t *testing.T) {
++		f := newAKSIdentityFixture(t)
++		f.handler.aksWorkloadIdentity.metadataClient.Transport = aksIdentityRoundTripper(func(*http.Request) (*http.Response, error) {
++			return nil, &tls.CertificateVerificationError{Err: errors.New("SENSITIVE")}
++		})
++		if code, _ := serveKubernetesRelease(t, f.handler); code != 404 || !errors.Is(f.handler.err, errAKSVersionCheckDenied) || strings.Contains(f.handler.err.Error(), "SENSITIVE") {
++			t.Fatal("certificate rejection must skip safely with daily backoff")
++		}
++	})
++}
++
++func TestAKSIdentityRejectsRedirectsAndInvalidRoutes(t *testing.T) {
++	for _, stage := range []string{"metadata", "token", "arm"} {
++		t.Run(stage, func(t *testing.T) {
++			f := newAKSIdentityFixture(t)
++			f.redirect = stage
++			if code, _ := serveKubernetesRelease(t, f.handler); code != 404 {
++				t.Fatal("redirect should not be followed")
++			}
++		})
++	}
++	for _, source := range []string{
++		"aks://auto-discover/wrong", "aks://auto-discover:443/with-workload-identity",
++		"aks://user:SENSITIVE@auto-discover/with-workload-identity",
++		"aks://auto-discover/with-workload-identity?preview=maybe",
++		"aks://auto-discover/with-workload-identity?subscription=SENSITIVE",
++	} {
++		f := newAKSIdentityFixture(t)
++		f.handler.source = source
++		if code, _ := serveKubernetesRelease(t, f.handler); code != 404 || f.metadataHits.Load() != 0 || strings.Contains(f.handler.err.Error(), "SENSITIVE") {
++			t.Fatal("invalid source must skip without network access or logging supplied secrets")
++		}
++	}
++	f := newAKSIdentityFixture(t)
++	t.Setenv("AZURE_AUTHORITY_HOST", "https://untrusted.example")
++	if code, _ := serveKubernetesRelease(t, f.handler); code != 404 || f.metadataHits.Load() != 0 {
++		t.Fatal("unsupported authority must not receive credentials")
++	}
++}

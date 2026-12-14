@@ -20,6 +20,7 @@ export type PodKind = {
     annotations?: Record<string, string>;
   };
   spec: {
+    imagePullSecrets?: Array<{ name: string }>;
     containers: Array<{
       name: string;
       image?: string;

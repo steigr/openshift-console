@@ -20,6 +20,7 @@ jobs:
       charts/openshift-console: ${{ steps.filter.outputs['charts/openshift-console'] }}
       charts/openshift-console-crds: ${{ steps.filter.outputs['charts/openshift-console-crds'] }}
       charts/openshift-console-stack: ${{ steps.filter.outputs['charts/openshift-console-stack'] }}
+      plugins/assessment/charts/console-assessment-plugin: ${{ steps.filter.outputs['plugins/assessment/charts/console-assessment-plugin'] }}
       plugins/cert-manager/charts/console-cert-manager-plugin: ${{ steps.filter.outputs['plugins/cert-manager/charts/console-cert-manager-plugin'] }}
       plugins/external-dns/charts/console-external-dns-plugin: ${{ steps.filter.outputs['plugins/external-dns/charts/console-external-dns-plugin'] }}
       plugins/external-secrets/charts/console-external-secrets-plugin: ${{ steps.filter.outputs['plugins/external-secrets/charts/console-external-secrets-plugin'] }}
@@ -60,6 +61,11 @@ jobs:
               - 'charts/openshift-console/**'
               - 'charts/openshift-console-stack/**'
               - 'plugins/*/charts/**'
+            plugins/assessment/charts/console-assessment-plugin:
+              - 'Makefile'
+              - 'config.mk'
+              - '.github/workflows/publish-charts.yml'
+              - 'plugins/assessment/**'
             plugins/cert-manager/charts/console-cert-manager-plugin:
               - 'Makefile'
               - 'config.mk'
@@ -128,6 +134,7 @@ jobs:
           - charts/openshift-console
           - charts/openshift-console-crds
           - charts/openshift-console-stack
+          - plugins/assessment/charts/console-assessment-plugin
           - plugins/cert-manager/charts/console-cert-manager-plugin
           - plugins/external-dns/charts/console-external-dns-plugin
           - plugins/external-secrets/charts/console-external-secrets-plugin

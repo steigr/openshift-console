@@ -34,6 +34,11 @@ EXTERNAL_DNS_PLUGIN_IMAGE ?= steigr/console-external-dns-plugin
 # --- plugins/cert-manager ----------------------------------------------------
 CERT_MANAGER_PLUGIN_IMAGE ?= steigr/console-cert-manager-plugin
 
+# --- plugins/assessment -------------------------------------------------------
+# Lists of Trivy Operator reports (aquasecurity.github.io), shown once the
+# VulnerabilityReport CRD is served.
+ASSESSMENT_PLUGIN_IMAGE ?= steigr/console-assessment-plugin
+
 # --- plugins/flux -------------------------------------------------------------
 FLUX_PLUGIN_IMAGE ?= steigr/console-flux-plugin
 

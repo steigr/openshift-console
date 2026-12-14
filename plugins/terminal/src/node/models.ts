@@ -30,6 +30,16 @@ export const ConfigMapModel: K8sModel = {
   namespaced: true,
 };
 
+export const SecretModel: K8sModel = {
+  abbr: 'S',
+  kind: 'Secret',
+  label: 'Secret',
+  labelPlural: 'Secrets',
+  plural: 'secrets',
+  apiVersion: 'v1',
+  namespaced: true,
+};
+
 export const ImageStreamTagModel: K8sModel = {
   abbr: 'IST',
   kind: 'ImageStreamTag',

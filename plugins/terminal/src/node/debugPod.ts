@@ -13,7 +13,7 @@ import { sessionTimeZone } from '../shared/timeZone';
 // convention.
 const SPEC_REFERENCE_ANNOTATION = 'node-terminal.netztronaut.de/spec-reference';
 const DEFAULT_CONFIGMAP_NAME = 'node-terminal';
-const DEFAULT_CONFIGMAP_NAMESPACE = 'openshift-console';
+export const DEFAULT_CONFIGMAP_NAMESPACE = 'openshift-console';
 
 const safeYAMLToJS = (yaml: string, fallback: any = null): any => {
   try {

@@ -12,7 +12,7 @@ import {
   useListPageFilter,
 } from '@openshift-console/dynamic-plugin-sdk';
 import { EmptyState, EmptyStateBody } from '@patternfly/react-core';
-import { Table, Tbody, Td, Th, Thead, Tr } from '@patternfly/react-table';
+import { ThProps, Table, Tbody, Td, Th, Thead, Tr } from '@patternfly/react-table';
 
 import { CertManagerModel } from '../../models';
 import ActionsDropdown from '../actions/ActionsDropdown';
@@ -22,6 +22,20 @@ export type ExtraColumn<T> = {
   id: string;
   title: string;
   render: (obj: T) => React.ReactNode;
+  // Makes the column sortable by this value (undefined sorts last).
+  sortValue?: (obj: T) => string | number | undefined;
+};
+
+const compareValues = (a?: string | number, b?: string | number): number => {
+  if (a === undefined || a === '') {
+    return b === undefined || b === '' ? 0 : 1;
+  }
+  if (b === undefined || b === '') {
+    return -1;
+  }
+  return typeof a === 'number' && typeof b === 'number'
+    ? a - b
+    : String(a).localeCompare(String(b), undefined, { numeric: true });
 };
 
 type GenericResourceListProps<T extends K8sResourceCommon> = {
@@ -98,6 +112,47 @@ function GenericResourceList<T extends K8sResourceCommon>({
 
   const showNamespace = model.namespaced && !namespace;
 
+  // Sortable columns in display order; Name and Created are always sortable.
+  const sortColumns: { id: string; sortValue: (obj: T) => string | number | undefined }[] = [
+    { id: 'name', sortValue: (o) => o.metadata?.name },
+    ...(showNamespace ? [{ id: 'namespace', sortValue: (o: T) => o.metadata?.namespace }] : []),
+    ...extraColumns.map((c) => ({ id: c.id, sortValue: c.sortValue })).filter((c): c is typeof sortColumns[number] => !!c.sortValue),
+    { id: 'created', sortValue: (o) => o.metadata?.creationTimestamp },
+  ];
+  const [sortId, setSortId] = React.useState<string>();
+  const [sortDir, setSortDir] = React.useState<'asc' | 'desc'>('asc');
+  const active = sortColumns.find((c) => c.id === sortId);
+  const sorted = React.useMemo(() => {
+    if (!active) {
+      return filtered;
+    }
+    const dir = sortDir === 'asc' ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      const av = active.sortValue(a);
+      const bv = active.sortValue(b);
+      // Missing values stay last in both directions.
+      const missing = (v?: string | number) => v === undefined || v === '';
+      if (missing(av) || missing(bv)) {
+        return compareValues(av, bv);
+      }
+      return dir * compareValues(av, bv);
+    });
+  }, [filtered, active, sortDir]);
+  const sortFor = (id: string): ThProps['sort'] | undefined => {
+    const idx = sortColumns.findIndex((c) => c.id === id);
+    if (idx < 0) {
+      return undefined;
+    }
+    return {
+      sortBy: { index: sortId === id ? idx : undefined, direction: sortDir },
+      onSort: (_e, _i, direction) => {
+        setSortId(id);
+        setSortDir(direction);
+      },
+      columnIndex: idx,
+    };
+  };
+
   return (
     <>
       <ListPageHeader title={model.labelPlural} />
@@ -119,17 +174,19 @@ function GenericResourceList<T extends K8sResourceCommon>({
           <Table aria-label={`${model.labelPlural} table`}>
             <Thead>
               <Tr>
-                <Th>{t('Name')}</Th>
-                {showNamespace && <Th>{t('Namespace')}</Th>}
+                <Th sort={sortFor('name')}>{t('Name')}</Th>
+                {showNamespace && <Th sort={sortFor('namespace')}>{t('Namespace')}</Th>}
                 {extraColumns.map((c) => (
-                  <Th key={c.id}>{c.title}</Th>
+                  <Th key={c.id} sort={sortFor(c.id)}>
+                    {c.title}
+                  </Th>
                 ))}
-                <Th>{t('Created')}</Th>
+                <Th sort={sortFor('created')}>{t('Created')}</Th>
                 <Th screenReaderText={t('Actions')} />
               </Tr>
             </Thead>
             <Tbody>
-              {filtered.map((obj) => (
+              {sorted.map((obj) => (
                 <ResourceRow
                   key={obj.metadata?.uid || obj.metadata?.name}
                   obj={obj}

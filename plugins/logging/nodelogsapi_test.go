@@ -7,7 +7,7 @@ import (
 
 func TestJournalArgs(t *testing.T) {
 	const cursor = "s=ca7d;i=5ca012;b=39e9;m=517d;t=65c2;x=fd47"
-	base := []string{"--no-pager", "--utc", "-W"}
+	base := []string{"--no-pager", "--utc", "--no-hostname"}
 
 	for name, tc := range map[string]struct {
 		query journalQuery

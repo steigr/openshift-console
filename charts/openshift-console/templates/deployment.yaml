@@ -1,3 +1,4 @@
+{{- $logoPath := printf "%s/assets/logo.svg" (.Values.config.publicDir | default "/opt/bridge/static" | trimSuffix "/") -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -107,6 +108,8 @@ spec:
               value: {{ .Values.auth.serviceAccountToken | toString | quote }}
             - name: BRIDGE_PLUGIN_IMPERSONATION
               value: {{ .Values.auth.pluginImpersonation | toString | quote }}
+            - name: BRIDGE_USER_AUTH_OIDC_TOKEN_PASSTHROUGH
+              value: {{ .Values.auth.oidcTokenPassthrough | toString | quote }}
             - name: BRIDGE_USER_AUTH_OIDC_DEBUG_LOGS
               value: {{ .Values.auth.oidcDebugLogs | toString | quote }}
             {{- with .Values.auth.cookieKeys.existingSecretName }}
@@ -125,6 +128,10 @@ spec:
               value: {{ .Values.config.branding | quote }}
             - name: BRIDGE_CUSTOM_PRODUCT_NAME
               value: {{ .Values.config.customProductName | quote }}
+            {{- if .Values.config.logoConfigMapName }}
+            - name: BRIDGE_CUSTOM_LOGO_FILES
+              value: {{ printf "Light=%s,Dark=%s" $logoPath $logoPath | quote }}
+            {{- end }}
             - name: BRIDGE_DOCUMENTATION_BASE_URL
               value: {{ .Values.config.documentationBaseUrl | quote }}
             - name: BRIDGE_STATUSPAGE_ID
@@ -175,6 +182,14 @@ spec:
             {{- end }}
             - name: BRIDGE_INTERNAL_PROTOCOL_SCHEME
               value: {{ .Values.monitoring.internalProtocolScheme | quote }}
+            - name: BRIDGE_PROMETHEUS_PUBLIC_URL
+              value: {{ .Values.monitoring.prometheusPublicUrl | quote }}
+            - name: BRIDGE_THANOS_PUBLIC_URL
+              value: {{ .Values.monitoring.thanosPublicUrl | default .Values.monitoring.prometheusPublicUrl | quote }}
+            - name: BRIDGE_ALERTMANAGER_PUBLIC_URL
+              value: {{ .Values.monitoring.alertmanagerPublicUrl | quote }}
+            - name: BRIDGE_GRAFANA_PUBLIC_URL
+              value: {{ .Values.monitoring.grafanaPublicUrl | quote }}
             - name: BRIDGE_THANOS_HOST
               value: {{ .Values.monitoring.thanosHost | quote }}
             - name: BRIDGE_THANOS_TENANCY_HOST
@@ -207,7 +222,8 @@ spec:
           {{- $openshiftAuth := and (eq .Values.auth.mode "openshift") .Values.oauthClient.create }}
           {{- $oidcClientSecret := and (eq .Values.auth.mode "oidc") .Values.auth.oidc.existingSecretName }}
           {{- $cookieKeys := and (eq .Values.auth.mode "oidc") .Values.auth.cookieKeys.existingSecretName }}
-          {{- if or $isHttps .Values.serviceCa.enabled $openshiftAuth $oidcClientSecret $cookieKeys }}
+          {{- $logo := .Values.config.logoConfigMapName }}
+          {{- if or $isHttps .Values.serviceCa.enabled $openshiftAuth $oidcClientSecret $cookieKeys $logo }}
           volumeMounts:
             {{- if $isHttps }}
             - name: serving-cert
@@ -234,8 +250,14 @@ spec:
               mountPath: /etc/openshift-console/cookie
               readOnly: true
             {{- end }}
+            {{- if $logo }}
+            - name: logo
+              mountPath: {{ $logoPath }}
+              subPath: logo.svg
+              readOnly: true
+            {{- end }}
           {{- end }}
-      {{- if or $isHttps .Values.serviceCa.enabled $openshiftAuth $oidcClientSecret $cookieKeys }}
+      {{- if or $isHttps .Values.serviceCa.enabled $openshiftAuth $oidcClientSecret $cookieKeys $logo }}
       volumes:
         {{- if $isHttps }}
         - name: serving-cert
@@ -261,6 +283,11 @@ spec:
         - name: cookie-keys
           secret:
             secretName: {{ .Values.auth.cookieKeys.existingSecretName }}
+        {{- end }}
+        {{- if $logo }}
+        - name: logo
+          configMap:
+            name: {{ $logo }}
         {{- end }}
       {{- end }}
       {{- with .Values.nodeSelector }}

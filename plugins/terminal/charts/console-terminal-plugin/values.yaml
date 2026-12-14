@@ -157,6 +157,7 @@ nodeTerminal:
   namespace: openshift-console
 
   image:
+    # Debug pods inherit the chart's imagePullSecrets above.
     repository: steigr/node-terminal-shim
     pullPolicy: IfNotPresent
     # Overrides the image tag whose default is the chart appVersion. Ignored

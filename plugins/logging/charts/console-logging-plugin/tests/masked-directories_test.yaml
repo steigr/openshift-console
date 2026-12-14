@@ -1,0 +1,60 @@
+suite: Node journal directory masks
+templates:
+  - daemonset.yaml
+tests:
+  - it: passes the original default mask list to startup validation
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NODE_LOGS_MASKED_DIRECTORIES
+            value: /usr/local,/usr/share,/usr/src,/usr/include,/usr/games,/usr/sbin,/usr/libexec
+  - it: allows a list without games
+    set:
+      nodeLogsApi.journalctl.maskDirs:
+        - local
+        - share
+        - src
+        - include
+        - sbin
+        - libexec
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NODE_LOGS_MASKED_DIRECTORIES
+            value: /usr/local,/usr/share,/usr/src,/usr/include,/usr/sbin,/usr/libexec
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: usr-mask
+            mountPath: /usr/games
+            readOnly: true
+  - it: supports disabling masks explicitly
+    set:
+      nodeLogsApi.journalctl.maskDirs: []
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NODE_LOGS_MASKED_DIRECTORIES
+            value: ""
+  - it: supports non-root reads across multiple journal file groups
+    set:
+      nodeLogsApi.journalGroupID: 23
+      nodeLogsApi.supplementalGroups:
+        - 190
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.supplementalGroups
+          value: [190]
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsGroup
+          value: 23
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.capabilities
+          value:
+            drop: [ALL]

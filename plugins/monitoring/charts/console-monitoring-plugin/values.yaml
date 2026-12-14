@@ -123,6 +123,7 @@ platformPrometheus:
 consolePlugin:
   create: true
   displayName: "Monitoring console plugin"
+  basePath: /api/plugins/monitoring/
 
 # Recording rules the console dashboard's Overview widgets need but that
 # upstream cluster-monitoring-operator (CMO) would normally provide, for

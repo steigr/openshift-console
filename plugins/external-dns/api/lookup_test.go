@@ -342,7 +342,7 @@ func TestCachedLookupHostnameServesFreshWithoutRefetching(t *testing.T) {
 
 	// All prefixes queried once on the first (uncached) call only; every
 	// subsequent call within the fresh window must be served from cache.
-	want := int32(len(txtRecordTypePrefixes()))
+	want := int32(len(txtOwnershipNames("cached.example.com")))
 	if got := f.callCount(); got != want {
 		t.Errorf("expected exactly %d upstream calls (one lookup), got %d", want, got)
 	}
@@ -389,31 +389,109 @@ func withFamilies(t *testing.T, ipv4, ipv6 bool) {
 	t.Cleanup(func() { enableIPv4, enableIPv6 = origV4, origV6 })
 }
 
-func TestTXTRecordTypePrefixesRespectsFamilyToggles(t *testing.T) {
+func TestTXTOwnershipNamesRespectsFamilyToggles(t *testing.T) {
 	cases := []struct {
 		name       string
 		ipv4, ipv6 bool
 		want       []string
 	}{
-		{name: "both enabled", ipv4: true, ipv6: true, want: []string{"", "a-", "aaaa-", "cname-"}},
-		{name: "ipv4 only", ipv4: true, ipv6: false, want: []string{"", "a-", "cname-"}},
-		{name: "ipv6 only", ipv4: false, ipv6: true, want: []string{"", "aaaa-", "cname-"}},
-		{name: "both disabled", ipv4: false, ipv6: false, want: []string{"", "cname-"}},
+		{name: "both enabled", ipv4: true, ipv6: true, want: []string{"app.example.com", "a-app.example.com", "aaaa-app.example.com", "cname-app.example.com"}},
+		{name: "ipv4 only", ipv4: true, ipv6: false, want: []string{"app.example.com", "a-app.example.com", "cname-app.example.com"}},
+		{name: "ipv6 only", ipv4: false, ipv6: true, want: []string{"app.example.com", "aaaa-app.example.com", "cname-app.example.com"}},
+		{name: "both disabled", ipv4: false, ipv6: false, want: []string{"app.example.com", "cname-app.example.com"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			withFamilies(t, c.ipv4, c.ipv6)
-			got := txtRecordTypePrefixes()
-			if len(got) != len(c.want) {
-				t.Fatalf("expected %v, got %v", c.want, got)
-			}
-			for i, p := range c.want {
-				if got[i] != p {
-					t.Errorf("expected %v, got %v", c.want, got)
-					break
-				}
-			}
+			assertNames(t, txtOwnershipNames("app.example.com"), c.want)
 		})
+	}
+}
+
+// withTXTAffixes temporarily overrides the configured external-dns TXT
+// prefixes/suffixes/wildcard replacement for the duration of a test.
+func withTXTAffixes(t *testing.T, prefixes, suffixes []string, wildcard string) {
+	t.Helper()
+	origP, origS, origW := txtPrefixes, txtSuffixes, txtWildcardReplacement
+	txtPrefixes, txtSuffixes, txtWildcardReplacement = prefixes, suffixes, wildcard
+	t.Cleanup(func() { txtPrefixes, txtSuffixes, txtWildcardReplacement = origP, origS, origW })
+}
+
+func assertNames(t *testing.T, got, want []string) {
+	t.Helper()
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("expected %v, got %v", want, got)
+	}
+}
+
+func TestTXTOwnershipNamesAppliesAffixes(t *testing.T) {
+	withFamilies(t, true, false)
+	cases := []struct {
+		name               string
+		prefixes, suffixes []string
+		wildcard, hostname string
+		want               []string
+	}{
+		{
+			name:     "dotted prefix",
+			prefixes: []string{"global."},
+			hostname: "uat.app.example.com",
+			want: []string{
+				"uat.app.example.com", "a-uat.app.example.com", "cname-uat.app.example.com",
+				"global.uat.app.example.com", "global.a-uat.app.example.com", "global.cname-uat.app.example.com",
+			},
+		},
+		{
+			name:     "suffix",
+			suffixes: []string{"-txt"},
+			hostname: "app.example.com",
+			want: []string{
+				"app.example.com", "a-app.example.com", "cname-app.example.com",
+				"app-txt.example.com", "a-app-txt.example.com", "cname-app-txt.example.com",
+			},
+		},
+		{
+			name:     "record type template",
+			prefixes: []string{"%{record_type}-ext."},
+			hostname: "app.example.com",
+			want: []string{
+				"app.example.com", "a-app.example.com", "cname-app.example.com",
+				"-ext.app.example.com", "a-ext.app.example.com", "cname-ext.app.example.com",
+			},
+		},
+		{
+			name:     "wildcard replacement",
+			wildcard: "any",
+			hostname: "*.example.com",
+			want:     []string{"any.example.com", "a-any.example.com", "cname-any.example.com"},
+		},
+		{
+			name:     "single label",
+			prefixes: []string{"p-"},
+			hostname: "localhost",
+			want:     []string{"localhost", "a-localhost", "cname-localhost", "p-localhost", "p-a-localhost", "p-cname-localhost"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			withTXTAffixes(t, c.prefixes, c.suffixes, c.wildcard)
+			assertNames(t, txtOwnershipNames(c.hostname), c.want)
+		})
+	}
+}
+
+func TestResolveHostnameFindsClaimUnderConfiguredPrefix(t *testing.T) {
+	withTXTAffixes(t, []string{"global.", "regional."}, nil, "")
+	newFakeTXT(t, map[string][]string{
+		"regional.a-uat.prefixed.example.com": {"\"heritage=external-dns,external-dns/owner=regional,external-dns/resource=service/app-uat/sftp\""},
+	})
+
+	got, _ := resolveHostname(t.Context(), defaultResolver, "uat.prefixed.example.com")
+	if !got.Managed {
+		t.Error("expected uat.prefixed.example.com to be managed via the regional.a- TXT record")
+	}
+	if got.OwnerID != "regional" {
+		t.Errorf("expected owner id 'regional', got %q", got.OwnerID)
 	}
 }
 

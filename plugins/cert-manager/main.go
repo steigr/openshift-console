@@ -2,6 +2,7 @@ package main
 
 import (
 	"embed"
+	"flag"
 	"fmt"
 	"log"
 	"net/http"
@@ -37,6 +38,10 @@ func rootPath(h http.Handler) http.Handler {
 }
 
 func main() {
+	flag.Parse()
+	if err := api.ValidateConfig(); err != nil {
+		log.Fatal(err)
+	}
 
 	var staticFS = http.FS(staticFiles)
 	fs := rootPath(http.FileServer(staticFS))

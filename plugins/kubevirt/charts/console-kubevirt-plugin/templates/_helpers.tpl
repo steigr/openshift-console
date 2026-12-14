@@ -63,7 +63,7 @@ Create the name of the service account to use
 
 {{/*
 Value of the app.kubernetes.io/instance label, which every selector includes:
-the release name unless instanceOverride pins it. An umbrella chart (e.g.
+the release name unless instanceOverride pins it. A parent chart (e.g.
 openshift-console-stack) sets it to the release name this chart had when it
 was installed on its own, since Deployment/DaemonSet selectors are immutable.
 */}}
